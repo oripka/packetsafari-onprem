@@ -19,6 +19,7 @@ from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
 from .api import ApiError, LocalApiClient, detect_api_base_url
+from .envfile import parse_env_file
 from .prompts import PromptOption, PromptSession
 from .operations import (
     DEFAULT_API_BASE_URL,
@@ -1123,13 +1124,55 @@ def _content_items(_ctx: MenuContext) -> list[MenuItem]:
     ]
 
 
+def _run_setup_wizard(ctx: MenuContext) -> None:
+    from .setup import run_setup
+
+    _clear()
+    _terminal_header("Setup", ctx)
+    run_setup(_operation_args(ctx, answers="", non_interactive=False, export_answers="", restart=False))
+    ctx.refresh_local()
+    _pause()
+
+
+def _approve_and_test_ai(ctx: MenuContext) -> None:
+    from .setup import approve_ai_host, _host_needs_approval
+    from .api import ApiError
+
+    _clear()
+    _terminal_header("Approve and test AI endpoint", ctx)
+    env = parse_env_file(ctx.layout.runtime_env_path) if ctx.layout.runtime_env_path.exists() else {}
+    default_url = str(env.get("PACKETSAFARI_AI_PROVIDER_BASE_URL") or "")
+    url = input(f"Model server URL [{default_url}]: ").strip() or default_url
+    if not url:
+        _print_error("Approve and test AI endpoint", "No URL given.", ctx)
+        return
+    try:
+        if _host_needs_approval(url):
+            result = approve_ai_host(_operation_args(ctx), url)
+            print(f"{GREEN}✓{RESET} Outbound access approved for {url}" + (" · proxy restarted" if result.get("restarted") else ""))
+        else:
+            print(f"{DIM}{url} is a local address; no approval needed.{RESET}")
+        summary = _onboarding_client(ctx).health_summary()
+        if summary.get("onboardingMode"):
+            test = _onboarding_client(ctx).onboarding_ai_test({"PACKETSAFARI_AI_PROVIDER_BASE_URL": url}).get("data") or {}
+            if test.get("ok"):
+                print(f"{GREEN}✓{RESET} Connected · {test.get('modelCount', 0)} model(s)")
+            else:
+                print(f"{YELLOW}!{RESET} Connection failed: {test.get('error')}")
+        else:
+            print(f"{DIM}Finish by running Test connection under Admin → AI settings in the browser.{RESET}")
+    except (ApiError, Exception) as exc:
+        _print_error("Approve and test AI endpoint", exc, ctx)
+        return
+    _pause()
+
+
 def _access_items(_ctx: MenuContext) -> list[MenuItem]:
     return [
+        MenuItem("Run setup wizard", "Guided configuration: URL, identity, mail, AI endpoint and first administrator. Resumable.", action=_run_setup_wizard),
+        MenuItem("Approve and test AI endpoint", "Open outbound access for a model server and test the connection.", action=_approve_and_test_ai),
         MenuItem("Show onboarding schema", "Inspect onboarding readiness and schema with sensitive values redacted.", action=_show_onboarding_schema),
-        MenuItem("Validate onboarding draft", "Validate pasted JSON without saving or finalizing it.", action=_validate_onboarding),
-        MenuItem("Save onboarding draft", "Validate and persist pasted onboarding JSON.", action=_save_onboarding),
-        MenuItem("Finalize onboarding", "Finalize onboarding and write managed runtime settings.", action=_finalize_onboarding, danger=True),
-        MenuItem("Show initial-admin command", "Print the backend-container command for initial administrator creation.", action=_show_initial_admin),
+        MenuItem("Show initial-admin command", "Print the backend-container command for initial administrator creation (recovery).", action=_show_initial_admin),
         MenuItem("Change administrator password", "Enter a password privately and run the backend maintenance helper.", action=_change_password, danger=True),
     ]
 
@@ -1141,7 +1184,7 @@ def _main_items(_ctx: MenuContext) -> list[MenuItem]:
         MenuItem("Health & services", "Product readiness, bounded logs, service restart, sizing and managed image cleanup.", submenu_factory=_health_items),
         MenuItem("Configuration", "Secret-safe configuration readiness and corporate upstream proxy controls.", submenu_factory=_configuration_items),
         MenuItem("Security content", "Signed content status, connected or offline activation, and independent rollback.", submenu_factory=_content_items),
-        MenuItem("Onboarding & access", "Onboarding drafts, first-administrator guidance and private password changes.", submenu_factory=_access_items),
+        MenuItem("Setup & access", "Setup wizard, AI endpoint approval, first-administrator guidance and password changes.", submenu_factory=_access_items),
         MenuItem("Change runtime root", "Switch between /opt/packetsafari and a local packetsafari-data layout.", action=_change_runtime_root),
     ]
 

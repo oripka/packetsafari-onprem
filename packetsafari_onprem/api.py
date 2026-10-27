@@ -101,6 +101,12 @@ class LocalApiClient:
     def onboarding_finalize(self, values: dict) -> dict:
         return self._request("POST", "/api/v2/onprem/onboarding/finalize", {"values": values})
 
+    def onboarding_ai_test(self, values: dict, *, api_key: str = "", timeout_seconds: int = 10) -> dict:
+        payload = {"values": values, "timeout_seconds": timeout_seconds}
+        if api_key:
+            payload["api_key"] = api_key
+        return self._request("POST", "/api/v2/onprem/onboarding/ai-test", payload)
+
     def onprem_status(self) -> dict:
         return self._request("GET", "/api/v2/onprem/status")
 

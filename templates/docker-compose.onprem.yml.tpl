@@ -526,16 +526,7 @@ services:
       - "{{ host_runtime_root }}:{{ container_runtime_root }}"
       - /var/run/docker.sock:/var/run/docker.sock
 
-volumes:
-  packetsafari-storage:
-  packetsafari-codexruntime:
-  packetsafari-agentcli-runtime:
-  packetsafari-agentcli-workspaces:
-  packetsafari-postgres:
-  packetsafari-redis:
-  packetsafari-egress-proxy-certs:
-  packetsafari-egress-monitor:
-
+{{ volume_definitions }}
 networks:
   packetsafari:
     driver: bridge

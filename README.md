@@ -51,6 +51,22 @@ sudo env HOME=/root packetsafari-ops
 packetsafari-ops tui
 ```
 
+After `install`, the setup wizard starts automatically in an interactive terminal
+(`packetsafari-ops setup` runs or resumes it later). It asks for the public URL,
+connectivity policy, identity, mail, the AI model server (approving its egress
+and testing the connection in the same step) and the first administrator, then
+applies the configuration, restarts the stack and prints a readiness summary.
+`setup --answers answers.json --non-interactive` repeats an install unattended;
+`setup --export-answers answers.json` writes that file from a finished setup
+with secrets blanked.
+
+Fresh installs keep all persistent data under one data root, by default
+`/var/lib/packetsafari` (`install --data-root`). `packetsafari-ops storage show`
+prints what lives where and what to mount and back up; `packetsafari-ops backup`
+takes a full backup; `storage migrate` moves an older install's Docker volumes
+under a data root. Installs made before Ops 0.3.0 keep their Docker volumes
+until migrated.
+
 The interactive operator uses staged Consola/Clack-style prompts without an
 external UI dependency. Arrow keys move, Enter opens the highlighted area or
 action, and Esc returns or exits. Completed navigation and deployment context

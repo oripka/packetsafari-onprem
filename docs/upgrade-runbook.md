@@ -56,6 +56,9 @@ packetsafari-ops update check
 packetsafari-ops update
 packetsafari-ops install --license ./license-token.json
 packetsafari-ops install --bundle /media/usb/packetsafari-10.0.1-offline.tar.zst
+packetsafari-ops setup
+packetsafari-ops storage show
+packetsafari-ops backup
 packetsafari-ops upgrade
 packetsafari-ops upgrade --manifest ./release-manifest.json
 packetsafari-ops upgrade --bundle /media/usb/packetsafari-10.0.1-offline.tar.zst

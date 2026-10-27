@@ -33,6 +33,7 @@ from pathlib import Path
 
 from . import __version__
 from .envfile import parse_env_file, quote_env_value, write_env_file
+from . import storage as storage_contract
 
 DEFAULT_RUNTIME_ROOT = "/opt/packetsafari"
 DEFAULT_CONTAINER_RUNTIME_ROOT = "/storage/onprem"
@@ -178,7 +179,22 @@ class RuntimeLayout:
         return self.runtime_root / "secrets"
 
     @property
+    def storage_state_path(self) -> Path:
+        return storage_contract.storage_state_path(self.state_dir)
+
+    @property
+    def data_root(self) -> Path | None:
+        """Host directory holding every data volume, or None for plain Docker volumes."""
+        if self.kind == "local-data-root":
+            return None
+        return storage_contract.data_root_from_state(self.state_dir)
+
+    @property
     def backup_dir(self) -> Path:
+        if self.kind != "local-data-root":
+            configured = str(storage_contract.read_storage_state(self.state_dir).get("backupDir") or "").strip()
+            if configured:
+                return Path(configured)
         return self.runtime_root / "backups"
 
     @property
@@ -2033,6 +2049,8 @@ def render_compose(layout: RuntimeLayout, manifest_path: Path, *, source_root: P
             str(layout.container_runtime_root),
             "--profile",
             profile,
+            "--data-root",
+            str(layout.data_root or ""),
             "--output",
             str(layout.compose_file),
         ],
@@ -4703,6 +4721,7 @@ def install_release(args) -> dict:
         if release_public_key_path.exists() and not layout.release_public_key_path.exists():
             shutil.copy2(release_public_key_path, layout.release_public_key_path)
 
+        storage = prepare_install_storage(layout, args)
         logging_values = resolve_logging_values(args)
         write_runtime_env(
             layout,
@@ -4734,8 +4753,130 @@ def install_release(args) -> dict:
                 "compose": str(layout.compose_sizing_file),
             },
             "hostRequirements": host_requirements,
-            "message": "PacketSafari on-prem installed in onboarding mode. Finish setup in `packetsafari-ops tui` or open /onprem/onboarding in the local UI.",
+            "storage": storage,
+            "message": "PacketSafari on-prem installed in onboarding mode. Run `packetsafari-ops setup` to finish configuration.",
         }
+
+
+def requested_data_root(args) -> Path | None:
+    """`--data-root none` keeps plain Docker volumes; otherwise the default data root."""
+    raw = str(getattr(args, "data_root", "") or storage_contract.DEFAULT_DATA_ROOT).strip()
+    if raw.lower() in {"none", "volumes", "docker"}:
+        return None
+    return Path(raw).expanduser()
+
+
+def prepare_install_storage(layout: RuntimeLayout, args) -> dict:
+    data_root = requested_data_root(args)
+    backup_dir = str(getattr(args, "backup_dir", "") or "").strip()
+    if data_root is None:
+        storage_contract.write_storage_state(layout.state_dir, data_root=None, backup_dir=Path(backup_dir) if backup_dir else None)
+        return {"layout": storage_contract.LAYOUT_VOLUMES, "dataRoot": ""}
+    preflight = storage_contract.preflight_data_root(data_root)
+    for warning in preflight["warnings"]:
+        print(f"WARNING: {warning}", file=sys.stderr, flush=True)
+    if not preflight["ok"] and not bool(getattr(args, "ignore_storage_preflight", False)):
+        raise RuntimeError("Data root check failed: " + " ".join(preflight["errors"]) + " Pass --ignore-storage-preflight to continue anyway.")
+    storage_contract.ensure_data_directories(data_root)
+    storage_contract.write_storage_state(
+        layout.state_dir, data_root=data_root,
+        backup_dir=Path(backup_dir) if backup_dir else None, note="fresh install",
+    )
+    return {"layout": storage_contract.LAYOUT_DATA_ROOT, "dataRoot": str(data_root), "preflight": preflight}
+
+
+def storage_show(args) -> dict:
+    layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+    return storage_contract.describe(layout.state_dir, runtime_root=layout.runtime_root, backup_dir=layout.backup_dir)
+
+
+def storage_preflight(args) -> dict:
+    data_root = requested_data_root(args) or Path(storage_contract.DEFAULT_DATA_ROOT)
+    return storage_contract.preflight_data_root(data_root)
+
+
+def _copy_volume_into_directory(layout: RuntimeLayout, volume: str, service: str, container_path: str, target: Path) -> None:
+    """Copy one Docker volume's content into a host directory using the image that already mounts it."""
+    docker_compose_run(
+        layout,
+        service,
+        ["sh", "-c", f"cp -a {container_path}/. /packetsafari-migrate-target/"],
+        extra_volumes=[f"{target}:/packetsafari-migrate-target"],
+        entrypoint="",
+    )
+
+
+def storage_migrate(args) -> dict:
+    """Move plain Docker volumes under one data root. Stops the stack while copying."""
+    layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+    if not supports_onprem_host_actions(layout):
+        raise RuntimeError("Storage migration is only supported for managed runtime roots like /opt/packetsafari.")
+    if layout.data_root is not None:
+        return {"status": "noop", "message": f"Storage already uses the data root {layout.data_root}.", "dataRoot": str(layout.data_root)}
+    data_root = requested_data_root(args) or Path(storage_contract.DEFAULT_DATA_ROOT)
+    preflight = storage_contract.preflight_data_root(data_root)
+    if not preflight["ok"] and not bool(getattr(args, "ignore_storage_preflight", False)):
+        raise RuntimeError("Data root check failed: " + " ".join(preflight["errors"]))
+    directories = storage_contract.volume_directories(data_root)
+    for path in directories.values():
+        if path.exists() and any(path.iterdir()):
+            raise RuntimeError(f"{path} is not empty; refusing to migrate into existing data. Move it away or choose another --data-root.")
+    with upgrade_lock(layout):
+        write_helper_status(layout, status="migrating", message=f"Moving data volumes under {data_root}.")
+        storage_contract.ensure_data_directories(data_root)
+        docker_compose_stop(layout, timeout=120)
+        copied: dict[str, dict] = {}
+        for volume, (sub, service, container_path, _purpose) in storage_contract.VOLUME_DIRECTORIES.items():
+            target = directories[volume]
+            if not storage_contract.docker_volume_exists(volume):
+                copied[volume] = {"hostPath": str(target), "files": 0, "bytes": 0, "skipped": "volume did not exist"}
+                continue
+            if service not in _rendered_compose_services(layout):
+                copied[volume] = {"hostPath": str(target), "files": 0, "bytes": 0, "skipped": f"service {service} not rendered"}
+                continue
+            _copy_volume_into_directory(layout, volume, service, container_path, target)
+            files, size = storage_contract.tree_summary(target)
+            copied[volume] = {"hostPath": str(target), "files": files, "bytes": size}
+        # The copies are complete; switch the rendering and drop the old volumes so
+        # Compose binds the new directories instead of reusing the old volumes.
+        storage_contract.write_storage_state(layout.state_dir, data_root=data_root, note="migrated from Docker volumes")
+        subprocess.run([*_compose_base_command(layout), "down"], check=True)
+        removed = []
+        for volume in storage_contract.VOLUME_DIRECTORIES:
+            if storage_contract.docker_volume_exists(volume):
+                subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)
+                removed.append(volume)
+        manifest_path = layout.release_manifest_path
+        render_compose(layout, manifest_path, profile=_active_deployment_profile(layout))
+        docker_compose_up(layout, pull_policy="never")
+        write_helper_status(layout, status="ok", message=f"Data volumes now live under {data_root}.")
+    return {
+        "status": "ok",
+        "dataRoot": str(data_root),
+        "copied": copied,
+        "removedVolumes": removed,
+        "message": f"Data moved under {data_root}. Check `packetsafari-ops doctor`, then `packetsafari-ops storage show`.",
+    }
+
+
+def backup_now(args) -> dict:
+    """Explicit full backup: stop application readers and writers, dump, archive, restart."""
+    layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+    with upgrade_lock(layout):
+        write_helper_status(layout, status="backing-up", message="Taking a full backup.")
+        docker_compose_stop(layout, services=BACKUP_QUIESCED_SERVICES, timeout=120)
+        try:
+            snapshot_dir = create_full_backup(layout)
+        finally:
+            docker_compose_up(layout, pull_policy="never")
+        write_helper_status(layout, status="ok", message=f"Backup written to {snapshot_dir}.")
+    snapshot = _read_json(snapshot_dir / "snapshot.json", {})
+    return {
+        "status": "ok",
+        "snapshot": str(snapshot_dir),
+        "artifacts": snapshot.get("dataArtifacts", {}),
+        "message": f"Backup written to {snapshot_dir}. Copy that directory and {layout.runtime_root}/env off the host.",
+    }
 
 
 def status(layout: RuntimeLayout) -> dict:
@@ -4755,6 +4896,8 @@ def status(layout: RuntimeLayout) -> dict:
         "composeFiles": compose_files,
         "sizing": _read_json(layout.sizing_state_path, {}),
         "sizingStatus": sizing_state_status(layout),
+        "storage": storage_contract.read_storage_state(layout.state_dir) if layout.kind != "local-data-root" else {"layout": "dev"},
+        "backupDir": str(layout.backup_dir),
         "storageMaintenance": storage_maintenance_health(layout),
         "backups": [path.name for path in sorted(layout.backup_dir.glob("*"), reverse=True) if path.is_dir()][:10],
     }
@@ -5226,6 +5369,34 @@ def restore_storage(layout: RuntimeLayout, snapshot_dir: Path) -> None:
     )
 
 
+EXTRA_DATA_ARCHIVE = "data-extra.tar"
+
+
+def backup_extra_data(layout: RuntimeLayout, snapshot_dir: Path) -> bool:
+    """Archive the small data-root directories that are not in storage.tar (Agent runtime login, proxy certs, workspaces)."""
+    data_root = getattr(layout, "data_root", None)
+    if data_root is None:
+        return False
+    present = [sub for sub in storage_contract.EXTRA_BACKUP_DIRECTORIES if (data_root / sub).exists()]
+    if not present:
+        return False
+    subprocess.run(["tar", "-C", str(data_root), "-cpf", str(snapshot_dir / EXTRA_DATA_ARCHIVE), *present], check=True)
+    return True
+
+
+def restore_extra_data(layout: RuntimeLayout, snapshot_dir: Path) -> None:
+    archive = snapshot_dir / EXTRA_DATA_ARCHIVE
+    data_root = getattr(layout, "data_root", None)
+    if data_root is None or not archive.exists():
+        return
+    for sub in storage_contract.EXTRA_BACKUP_DIRECTORIES:
+        target = data_root / sub
+        if target.exists():
+            for child in target.iterdir():
+                shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
+    subprocess.run(["tar", "-C", str(data_root), "-xpf", str(archive)], check=True)
+
+
 def create_full_backup(layout: RuntimeLayout) -> Path:
     snapshot_dir = snapshot_runtime(layout)
     complete_full_backup(layout, snapshot_dir)
@@ -5235,6 +5406,9 @@ def create_full_backup(layout: RuntimeLayout) -> Path:
 def complete_full_backup(layout: RuntimeLayout, snapshot_dir: Path) -> None:
     backup_postgres(layout, snapshot_dir)
     backup_storage(layout, snapshot_dir)
+    artifact_names = ["postgres.dump", "storage.tar"]
+    if backup_extra_data(layout, snapshot_dir):
+        artifact_names.append(EXTRA_DATA_ARCHIVE)
     _write_json(
         snapshot_dir / "snapshot.json",
         {
@@ -5242,11 +5416,12 @@ def complete_full_backup(layout: RuntimeLayout, snapshot_dir: Path) -> None:
             "backupMode": "inline",
             "postgresBackup": "postgres.dump",
             "storageBackup": "storage.tar",
+            "dataRoot": str(getattr(layout, "data_root", None) or ""),
             "completedAt": utc_now(),
             "dataArtifacts": {
                 name: {"sizeBytes": (snapshot_dir / name).stat().st_size,
                        "sha256": _sha256(snapshot_dir / name)}
-                for name in ("postgres.dump", "storage.tar")
+                for name in artifact_names
             },
         },
     )
@@ -5454,7 +5629,10 @@ def validate_data_snapshot(layout: RuntimeLayout, snapshot_dir: Path) -> None:
     snapshot = _read_json(snapshot_dir / "snapshot.json", {})
     artifacts = snapshot.get("dataArtifacts")
     if artifacts is not None:
-        for name in ("postgres.dump", "storage.tar"):
+        names = ["postgres.dump", "storage.tar"]
+        if isinstance(artifacts, dict) and EXTRA_DATA_ARCHIVE in artifacts:
+            names.append(EXTRA_DATA_ARCHIVE)
+        for name in names:
             record = artifacts.get(name, {}) if isinstance(artifacts, dict) else {}
             path = snapshot_dir / name
             if (not isinstance(record, dict)
@@ -5484,6 +5662,7 @@ def restore_snapshot(layout: RuntimeLayout, snapshot_dir: Path, *, restore_data:
     if restore_data:
         restore_postgres(layout, snapshot_dir)
         restore_storage(layout, snapshot_dir)
+        restore_extra_data(layout, snapshot_dir)
     if restart_services:
         docker_compose_up(layout, pull_policy="never")
 

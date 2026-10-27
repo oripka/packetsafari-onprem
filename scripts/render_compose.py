@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from packetsafari_onprem.storage import render_volume_block  # noqa: E402
 
 
 def image_ref(images: dict, key: str, default: str = "") -> str:
@@ -67,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host-runtime-root", default="/opt/packetsafari")
     parser.add_argument("--container-runtime-root", default="/storage/onprem")
     parser.add_argument("--profile", choices=["onprem", "saas"], default="onprem")
+    parser.add_argument("--data-root", default="", help="Bind every data volume to a subdirectory of this host path. Empty keeps plain Docker volumes.")
     args = parser.parse_args(argv)
 
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -98,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         "host_runtime_root": args.host_runtime_root,
         "container_runtime_root": args.container_runtime_root,
         "packet_gateway_network_exposure": _packet_gateway_network_exposure(manifest, args.profile),
+        "volume_definitions": render_volume_block(Path(args.data_root) if str(args.data_root or "").strip() else None),
         "worker_supervisor_init": (
             "source /app/scripts/worker_supervisor.sh" if (manifest.get('runtimeContract') or {}).get('workerDrainVersion') == 1 else
             'PIDS=(); shutdown() { kill -TERM "$${PIDS[@]}" 2>/dev/null || true; }; trap shutdown TERM INT'),

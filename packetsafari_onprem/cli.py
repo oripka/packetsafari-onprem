@@ -12,6 +12,8 @@ if __package__ in {None, ""}:
     from packetsafari_onprem.console import Console
     from packetsafari_onprem.api import LocalApiClient, detect_api_base_url
     from packetsafari_onprem.menu import run_menu
+    from packetsafari_onprem.setup import run_setup
+    from packetsafari_onprem import storage as storage_contract
     from packetsafari_onprem.operations import (
         DEFAULT_API_BASE_URL,
         DEFAULT_CONTAINER_RUNTIME_ROOT,
@@ -30,6 +32,10 @@ if __package__ in {None, ""}:
         check_for_update,
         configuration_overview,
         install_release,
+        backup_now,
+        storage_migrate,
+        storage_preflight,
+        storage_show,
         operate_security_content,
         rollback_release,
         runtime_layout,
@@ -45,6 +51,8 @@ else:
     from .console import Console
     from .api import LocalApiClient, detect_api_base_url
     from .menu import run_menu
+    from .setup import run_setup
+    from . import storage as storage_contract
     from .operations import (
         DEFAULT_API_BASE_URL,
         DEFAULT_CONTAINER_RUNTIME_ROOT,
@@ -63,6 +71,10 @@ else:
         check_for_update,
         configuration_overview,
         install_release,
+        backup_now,
+        storage_migrate,
+        storage_preflight,
+        storage_show,
         operate_security_content,
         rollback_release,
         runtime_layout,
@@ -163,6 +175,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Initial runtime connectivity contract. Use airgapped before starting an offline-isolated deployment.",
     )
     install.add_argument("--size", choices=["auto", "small", "medium", "large", "none"], default="auto")
+    install.add_argument("--data-root", default="", help="Host directory for all persistent data (default /var/lib/packetsafari). Use `none` to keep plain Docker volumes.")
+    install.add_argument("--backup-dir", default="", help="Directory for backups. Defaults to <runtime root>/backups.")
+    install.add_argument("--ignore-storage-preflight", action="store_true", help="Continue even when the data root check fails.")
+    install.add_argument("--no-setup", action="store_true", help="Do not start the setup wizard after the stack is up.")
+
+    storage = subparsers.add_parser("storage", help="Show where data lives, check a data disk, or move Docker volumes under one data root.")
+    storage.add_argument("action", choices=["show", "preflight", "migrate"])
+    storage.add_argument("--data-root", default="", help="Data root to check or migrate to (default /var/lib/packetsafari).")
+    storage.add_argument("--ignore-storage-preflight", action="store_true")
+    storage.add_argument("--json", action="store_true")
+
+    backup = subparsers.add_parser("backup", help="Take a full backup now (stops application services briefly).")
+    backup.add_argument("--json", action="store_true")
+
+    setup = subparsers.add_parser("setup", help="Guided first-time configuration: URL, identity, mail, AI endpoint, administrator. Resumable.")
+    setup.add_argument("--api-base-url")
+    setup.add_argument("--answers", help="JSON answers file for unattended setup (see `setup --export-answers`).")
+    setup.add_argument("--non-interactive", action="store_true", help="Never prompt; fail when an answer is missing.")
+    setup.add_argument("--export-answers", help="Write the non-secret answers of a finished setup to this file and exit.")
+    setup.add_argument("--restart", action="store_true", help="Forget recorded progress and start from the first step.")
 
     status_parser = subparsers.add_parser("status", help="Show installer/runtime status.")
     status_parser.add_argument("--json", action="store_true")
@@ -522,8 +554,33 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "install":
         ui.log("start", "Installing release")
-        print(json.dumps(install_release(args), indent=2))
+        payload = install_release(args)
+        print(json.dumps(payload, indent=2))
         ui.log("success", "Install command completed; inspect the returned health status")
+        interactive = bool(sys.stdin.isatty() and sys.stdout.isatty())
+        if interactive and not args.no_setup and not args.non_interactive:
+            setup_args = argparse.Namespace(
+                runtime_root=args.runtime_root, container_runtime_root=args.container_runtime_root,
+                api_base_url=None, answers="", non_interactive=False, export_answers="", restart=False,
+            )
+            return run_setup(setup_args)
+        print("Next: run `sudo packetsafari-ops setup` to configure PacketSafari.", file=sys.stderr)
+        return 0
+    if args.command == "setup":
+        return run_setup(args)
+    if args.command == "storage":
+        if args.action == "show":
+            payload = storage_show(args)
+            print(json.dumps(payload, indent=2) if args.json else storage_contract.format_describe(payload))
+            return 0
+        if args.action == "preflight":
+            payload = storage_preflight(args)
+            print(json.dumps(payload, indent=2))
+            return 0 if payload.get("ok") else 1
+        print(json.dumps(storage_migrate(args), indent=2))
+        return 0
+    if args.command == "backup":
+        print(json.dumps(backup_now(args), indent=2))
         return 0
     if args.command == "status":
         payload = status(runtime_layout(args.runtime_root, args.container_runtime_root))

@@ -82,9 +82,20 @@ install_ubuntu_host_deps() {
 
   echo "Installing PacketSafari host prerequisites with apt-get: ${missing[*]}" >&2
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y --no-install-recommends \
-    ca-certificates curl python3 tar openssl zstd docker.io docker-compose-v2
+  local host_deps_dir="${PACKETSAFARI_ONPREM_HOST_DEPS_DIR:-${SCRIPT_DIR}/host-deps}"
+  if apt-get update >/dev/null 2>&1 && apt-get install -y --no-install-recommends \
+      ca-certificates curl python3 tar openssl zstd docker.io docker-compose-v2; then
+    :
+  elif ls "${host_deps_dir}"/*.deb >/dev/null 2>&1; then
+    # Offline host: install the package set shipped next to this script.
+    echo "No package mirror reachable; installing host packages from ${host_deps_dir}" >&2
+    apt-get install -y --no-install-recommends "${host_deps_dir}"/*.deb \
+      || dpkg -i "${host_deps_dir}"/*.deb
+  else
+    echo "Cannot install host packages: no package mirror is reachable and ${host_deps_dir} has no .deb files." >&2
+    echo "Either install Docker, docker-compose-v2, zstd, curl, openssl and python3 yourself, or copy the host-deps directory from the release into ${host_deps_dir}." >&2
+    exit 1
+  fi
   systemctl enable --now docker >/dev/null 2>&1 || service docker start >/dev/null 2>&1 || true
 }
 
@@ -162,12 +173,12 @@ ACTION="${1:-install}"
 export PYTHONPATH="${BUNDLE_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 case "${ACTION}" in
-  install|status|doctor|update|upgrade|rollback|tui|tune|onboard|config|iam|diagnostics)
+  install|setup|storage|backup|status|doctor|update|upgrade|rollback|tui|tune|onboard|config|iam|diagnostics)
     exec python3 "${ENTRYPOINT}" "$@"
     ;;
   *)
     echo "Unknown action: ${ACTION}" >&2
-    echo "Supported actions: install, status, doctor, update, upgrade, rollback, tui, tune, onboard, config, iam, diagnostics" >&2
+    echo "Supported actions: install, setup, storage, backup, status, doctor, update, upgrade, rollback, tui, tune, onboard, config, iam, diagnostics" >&2
     exit 1
     ;;
 esac
