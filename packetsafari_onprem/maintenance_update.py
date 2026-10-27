@@ -42,7 +42,7 @@ def restore_before_changes(runtime, journal, timeout):
     proxy.docker('start', worker)
     ready(runtime, [name(service, active) for service in COHORT], timeout)
     proxy.switch(runtime.directory / 'proxy', stack['proxyName'],
-                 runtime.container(active), sharkd=runtime.container(name('sharkd', active)),
+                 runtime.container(active), gateway=runtime.container(name('packet-gateway', active)),
                  drain_timeout=0)
     journal['phase'] = 'aborted-before-changes'
     save(runtime.journal_file, journal)
@@ -129,7 +129,7 @@ def deploy(runtime, *, prepare, start, verify=lambda: None, commit=lambda: None,
         print('Maintenance: checking readiness before reopening ingress', file=sys.stderr, flush=True)
         ready(runtime, list(COHORT), timeout)
         proxy.switch(runtime.directory / 'proxy', stack['proxyName'], runtime.container('backend'),
-                     sharkd=runtime.container('sharkd'), drain_timeout=0)
+                     gateway=runtime.container('packet-gateway'), drain_timeout=0)
         journal.setdefault('timing', {})['ingressReopenedAt'] = time.time()
         save(runtime.journal_file, journal)
         try:

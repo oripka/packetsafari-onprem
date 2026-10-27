@@ -1316,21 +1316,21 @@ def _service_cpu_plan(vcpus: int, profile: str) -> dict[str, float]:
         redis = 1.0
         postgres = min(4.0, max(2.0, vcpus * 0.10))
         backend = min(6.0, max(1.5, vcpus * 0.15))
-        sharkd = min(24.0, max(4.0, vcpus * 0.55))
+        packet_gateway = min(24.0, max(4.0, vcpus * 0.55))
         worker = min(24.0, max(4.0, vcpus * 0.75))
     elif profile == "medium":
         frontend = 0.5
         redis = 0.75
         postgres = 1.5
         backend = min(2.0, max(1.0, vcpus * 0.15))
-        sharkd = min(6.0, max(1.25, vcpus * 0.35))
+        packet_gateway = min(6.0, max(1.25, vcpus * 0.35))
         worker = min(10.0, max(1.5, vcpus * 0.55))
     else:
         frontend = 0.5
         redis = 0.5
         postgres = 1.0
         backend = min(1.25, max(0.75, vcpus * 0.18))
-        sharkd = min(1.5, max(1.0, vcpus * 0.20))
+        packet_gateway = min(1.5, max(1.0, vcpus * 0.20))
         worker = min(2.0, max(1.0, vcpus * 0.25))
 
     return {
@@ -1339,7 +1339,7 @@ def _service_cpu_plan(vcpus: int, profile: str) -> dict[str, float]:
         "worker": _round_cpu(worker),
         "redis": _round_cpu(redis),
         "postgres": _round_cpu(postgres),
-        "sharkd": _round_cpu(sharkd),
+        "packet-gateway": _round_cpu(packet_gateway),
         "audit-forwarder": 0.25,
     }
 
@@ -1357,7 +1357,7 @@ def _scale_memory_plan(memory_bytes: int, raw: dict[str, int]) -> dict[str, int]
         "worker": 1536 * MIB,
         "redis": 256 * MIB,
         "postgres": 1024 * MIB,
-        "sharkd": 1024 * MIB,
+        "packet-gateway": 1024 * MIB,
         "audit-forwarder": 128 * MIB,
     }
     return {
@@ -1375,7 +1375,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
             "worker": 6 * GIB,
             "redis": 1536 * MIB,
             "postgres": 3 * GIB,
-            "sharkd": 4 * GIB,
+            "packet-gateway": 4 * GIB,
             "audit-forwarder": 512 * MIB,
         },
         "medium": {
@@ -1384,7 +1384,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
             "worker": 16 * GIB,
             "redis": 3 * GIB,
             "postgres": 6 * GIB,
-            "sharkd": 10 * GIB,
+            "packet-gateway": 10 * GIB,
             "audit-forwarder": 768 * MIB,
         },
         "large": {
@@ -1393,7 +1393,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
             "worker": 56 * GIB,
             "redis": 6 * GIB,
             "postgres": 10 * GIB,
-            "sharkd": 20 * GIB,
+            "packet-gateway": 20 * GIB,
             "audit-forwarder": 1 * GIB,
         },
     }[profile]
@@ -1404,7 +1404,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
             "worker": 0.60,
             "redis": 0.04,
             "postgres": 0.08,
-            "sharkd": 0.18,
+            "packet-gateway": 0.18,
             "audit-forwarder": 0.02,
         }
     elif profile == "medium":
@@ -1414,7 +1414,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
             "worker": 0.42,
             "redis": 0.05,
             "postgres": 0.10,
-            "sharkd": 0.18,
+            "packet-gateway": 0.18,
             "audit-forwarder": 0.02,
         }
     else:
@@ -1424,7 +1424,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
             "worker": 0.30,
             "redis": 0.06,
             "postgres": 0.12,
-            "sharkd": 0.20,
+            "packet-gateway": 0.20,
             "audit-forwarder": 0.02,
         }
     raw = {
@@ -1433,7 +1433,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
         "worker": min(max_by_profile["worker"], max(3 * GIB, int(memory_bytes * weights["worker"]))),
         "redis": min(max_by_profile["redis"], max(512 * MIB, int(memory_bytes * weights["redis"]))),
         "postgres": min(max_by_profile["postgres"], max(2 * GIB, int(memory_bytes * weights["postgres"]))),
-        "sharkd": min(max_by_profile["sharkd"], max(2 * GIB, int(memory_bytes * weights["sharkd"]))),
+        "packet-gateway": min(max_by_profile["packet-gateway"], max(2 * GIB, int(memory_bytes * weights["packet-gateway"]))),
         "audit-forwarder": min(
             max_by_profile["audit-forwarder"],
             max(256 * MIB, int(memory_bytes * weights["audit-forwarder"])),
@@ -1471,7 +1471,7 @@ def _build_sizing_plan(layout: RuntimeLayout, requested_profile: str) -> dict[st
             "memoryBytes": int(memory_plan[service]),
             "memoryLimited": False,
         }
-        for service in ("frontend", "backend", "worker", "postgres", "redis", "sharkd", "audit-forwarder")
+        for service in ("frontend", "backend", "worker", "postgres", "redis", "packet-gateway", "audit-forwarder")
     }
 
     aichat_concurrency = {"small": 2, "medium": 2, "large": 3}[effective_profile]
@@ -1480,7 +1480,8 @@ def _build_sizing_plan(layout: RuntimeLayout, requested_profile: str) -> dict[st
         "medium": max(4, min(8, vcpus // 2)),
         "large": max(6, min(12, vcpus // 2)),
     }[effective_profile]
-    sharkd_lru_size = {"small": 4, "medium": 10, "large": 16}[effective_profile]
+    engine_session_lru_size = {"small": 4, "medium": 10, "large": 16}[effective_profile]
+    gateway_engine_processes = {"small": 4, "medium": 8, "large": 16}[effective_profile]
     rule_shard_workers = {"small": 1, "medium": 2, "large": 4}[effective_profile]
     index_cpu_fraction = {"small": "0.60", "medium": "0.70", "large": "0.85"}[effective_profile]
     worker_memory_mib = max(1, int(int(services["worker"]["memoryBytes"]) / MIB))
@@ -1521,7 +1522,8 @@ def _build_sizing_plan(layout: RuntimeLayout, requested_profile: str) -> dict[st
         "PACKETSAFARI_ROW_WINDOW_INFLIGHT_WAIT_SECONDS": "12",
         "PACKETSAFARI_ROW_WINDOW_LOCK_TTL_SECONDS": "30",
         "PACKETSAFARI_MAINTENANCE_STORAGE_CLEANUP_RESCHEDULE_ENABLED": "true",
-        "PACKETSAFARI_CAPTURE_SHARKD_LRU_SIZE": str(sharkd_lru_size),
+        "PACKETSAFARI_CAPTURE_SHARKD_LRU_SIZE": str(engine_session_lru_size),
+        "PACKETSAFARI_GATEWAY_ENGINE_MAX_PROCESSES": str(gateway_engine_processes),
         "PACKETSAFARI_SHARKD_PACKETSTATS_RULE_SHARD_WORKERS": str(rule_shard_workers),
         "HEAVY_STAGE_MIN_AVAILABLE_MIB": str({"small": 768, "medium": 1024, "large": 1536}[effective_profile]),
         "HEAVY_STAGE_MEMORY_SOFT_LIMIT_PERCENT": str({"small": 78, "medium": 82, "large": 84}[effective_profile]),
@@ -1705,7 +1707,14 @@ def _render_sizing_compose(layout: RuntimeLayout, plan: dict[str, object]) -> st
         *service_block("worker", env_file=True, extra=worker_command),
         *service_block("postgres", env_file=True, extra=postgres_command),
         *service_block("redis", env_file=True, extra=redis_command),
-        *service_block("sharkd", env_file=True),
+        *service_block(
+            "packet-gateway",
+            env_file=True,
+            extra=[
+                "    environment:",
+                f"      - PACKETSAFARI_ENGINE_MAX_PROCESSES={env.get('PACKETSAFARI_GATEWAY_ENGINE_MAX_PROCESSES') or '8'}",
+            ],
+        ),
         *service_block("audit-forwarder"),
     ]
     return "\n".join(lines) + "\n"
@@ -3843,7 +3852,7 @@ def docker_compose_stop(layout: RuntimeLayout, *, services: list[str] | None = N
         compose_command = _compose_base_command(layout)
 
     # Do not pass `docker compose stop -t` here. That option overrides each
-    # service's stop_grace_period, which made a non-responsive sharkd delay an
+    # service's stop_grace_period, which made a non-responsive service delay an
     # upgrade for the full 120-second host watchdog instead of its configured
     # five seconds. Keep `timeout` solely as a guard against Compose or Docker
     # itself hanging; normal container termination follows the rendered
@@ -4007,7 +4016,7 @@ def write_runtime_env(
     mfa_secret_key = secrets.token_urlsafe(64)
     organization_secret_key = secrets.token_urlsafe(64)
     agent_stream_ticket_secret = secrets.token_urlsafe(64)
-    sharkd_secret = secrets.token_urlsafe(64)
+    packet_gateway_token_secret = secrets.token_urlsafe(64)
     lines = [
         "# Managed by PacketSafari on-prem Python operations.",
         "# Finalize onboarding writes the managed runtime env, then the first admin is created manually from inside the backend container.",
@@ -4039,9 +4048,6 @@ def write_runtime_env(
         'PACKETSAFARI_RUNTIME_CACHE_REDIS_DB="0"',
         f"PACKETSAFARI_RUNTIME_CACHE_REDIS_PASSWORD={quote_env_value(redis_password)}",
         'PACKETSAFARI_RUNTIME_CHECKPOINT_REDIS_DB="0"',
-        'PACKETSAFARI_CAPTURE_SHARKD_HOST="sharkd"',
-        'PACKETSAFARI_CAPTURE_SHARKD_PORT="4448"',
-        'PACKETSAFARI_CAPTURE_SHARKD_PROTOCOL="ws"',
         'PACKETSAFARI_PUBLIC_BASE_URL=""',
         'CORS_ALLOWED_ORIGINS=""',
         # Fresh on-prem installs commonly start over plain HTTP on an appliance
@@ -4057,8 +4063,8 @@ def write_runtime_env(
         f"AI_AGENT_STREAM_TICKET_SECRET={quote_env_value(agent_stream_ticket_secret)}",
         'AI_AGENT_STREAM_GATEWAY_INTERNAL_URL="http://agent-stream-gateway:8091"',
         'AI_AGENT_STREAM_TICKET_TTL_SECONDS="30"',
-        f"PACKETSAFARI_CAPTURE_SHARKD_JWT_SECRET={quote_env_value(sharkd_secret)}",
-        f"SHARKD_JWT_SECRET={quote_env_value(sharkd_secret)}",
+        f"PACKETSAFARI_CAPTURE_SHARKD_JWT_SECRET={quote_env_value(packet_gateway_token_secret)}",
+        f"SHARKD_JWT_SECRET={quote_env_value(packet_gateway_token_secret)}",
     ]
     for key, value in logging_values.items():
         lines.append(f"{key}={quote_env_value(value)}")
@@ -5064,7 +5070,7 @@ UPGRADE_RECREATED_IMAGE_SERVICES = [
     "worker",
     "agent-cli-runner",
     "agent-stream-gateway",
-    "sharkd",
+    "packet-gateway",
     "egress-firewall",
     "egress-ironproxy",
     "egress-dns",
@@ -5072,7 +5078,7 @@ UPGRADE_RECREATED_IMAGE_SERVICES = [
 
 # PostgreSQL/Redis stay up for backup; every app reader/writer is quiesced.
 BACKUP_QUIESCED_SERVICES = [
-    "frontend", "backend", "worker", "sharkd", "agent-cli-runner",
+    "frontend", "backend", "worker", "packet-gateway", "agent-cli-runner",
     "agent-stream-gateway", "egress-firewall", "egress-ironproxy", "egress-dns",
 ]
 
@@ -5086,7 +5092,7 @@ def _manifest_service_image_refs(manifest: dict) -> dict[str, str]:
         "worker": image_ref(images, "worker", backend_image),
         "agent-cli-runner": image_ref(images, "agent-cli-runner"),
         "agent-stream-gateway": image_ref(images, "agent-stream-gateway", backend_image),
-        "sharkd": image_ref(images, "sharkd"),
+        "packet-gateway": image_ref(images, "packet-gateway", image_ref(images, "worker", backend_image)),
         "egress-firewall": image_ref(images, "egress-firewall"),
         "egress-ironproxy": image_ref(images, "egress-ironproxy"),
         "egress-dns": image_ref(
@@ -5716,7 +5722,6 @@ def prepare_offline_bundle(
                 "worker",
                 "redis",
                 "postgres",
-                "sharkd",
                 "egress-dns",
                 "egress-ironproxy",
                 "egress-firewall",
@@ -6021,52 +6026,41 @@ def validate_rendered_security_consumer(layout: RuntimeLayout) -> None:
         raise RuntimeError("Rendered target worker does not declare a Celery consumer for the security queue")
 
 
-def _backend_sharkd_probe(layout: RuntimeLayout) -> dict[str, object]:
+def _packet_gateway_probe(layout: RuntimeLayout) -> dict[str, object]:
+    """The browser packet gateway answers /healthz once its engine runtime is ready."""
     if not layout.compose_file.exists():
         return {"ok": False, "error": "compose_file_missing"}
     probe = """
 import json
-import sys
+import urllib.request
 
 try:
-    from packetsafari.common.connect import get_sharkcdm
-
-    raw = get_sharkcdm().dispatch("info")
-    payload = json.loads(raw) if isinstance(raw, str) else raw
-    print(json.dumps({
-        "ok": True,
-        "responseKeys": sorted(payload.keys()) if isinstance(payload, dict) else [],
-    }))
+    with urllib.request.urlopen("http://127.0.0.1:8092/healthz", timeout=3) as response:
+        response.read(1024)
+        print(json.dumps({"ok": 200 <= response.status < 300, "status": response.status}))
 except Exception as exc:
     print(json.dumps({"ok": False, "error": str(exc)}))
-    sys.exit(1)
-""".strip()
-    command = [*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), "python3", "-c", probe]
+    raise
+"""
+    command = [*_compose_base_command(layout), "exec", "-T", active_runtime_service(layout, "packet-gateway"), "python3", "-c", probe]
     try:
         result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "probe_timeout"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
-
     payload: dict[str, object] = {}
-    raw_output = result.stdout.strip()
-    if raw_output:
+    output = result.stdout.strip().splitlines()
+    if output:
         try:
-            parsed = json.loads(raw_output.splitlines()[-1])
+            parsed = json.loads(output[-1])
             if isinstance(parsed, dict):
                 payload = parsed
         except Exception:
-            payload = {"stdout": raw_output}
+            payload = {}
     if result.returncode != 0:
-        return {
-            **payload,
-            "ok": False,
-            "error": str(payload.get("error") or result.stderr.strip() or raw_output or f"probe exited {result.returncode}"),
-        }
-    return {**payload, "ok": bool(payload.get("ok", True))}
-
-
+        return {"ok": False, "error": str(payload.get("error") or result.stderr.strip() or "packet_gateway_health_failed")}
+    return payload or {"ok": False, "error": "packet_gateway_health_missing_result"}
 def _backend_intelligence_probe(layout: RuntimeLayout) -> dict[str, object]:
     if not layout.compose_file.exists():
         return {"ok": False, "error": "compose_file_missing"}
@@ -6276,8 +6270,8 @@ def doctor_deployment(args) -> dict:
     gateway = _agent_stream_gateway_probe(layout)
     add_check("agent_stream_gateway", bool(gateway.get("ok")), **gateway)
 
-    sharkd = _backend_sharkd_probe(layout)
-    add_check("backend_sharkd", bool(sharkd.get("ok")), **sharkd)
+    packet_gateway = _packet_gateway_probe(layout)
+    add_check("packet_gateway", bool(packet_gateway.get("ok")), **packet_gateway)
 
     intelligence = _backend_intelligence_probe(layout)
     add_check("intelligence_updates", bool(intelligence.get("ok")), **intelligence)
@@ -6323,10 +6317,11 @@ def verify_deployment(args) -> dict:
         active = stack['active']
         base_services = stack['fleetBases'][active]['services']
         names = {service: fleet_update.name(base_services[service].get('container_name', service), active)
-                 for service in ('backend', 'worker', 'sharkd')}
+                 for service in ('backend', 'worker', 'packet-gateway')}
         names['deployment-proxy'] = stack['proxyName']
         for service, container in names.items():
-            expected_image = image_ref(manifest.get('images') or {}, service)
+            expected_image = (_manifest_service_image_refs(manifest).get(service)
+                              or image_ref(manifest.get('images') or {}, service))
             try:
                 observed = deployment_proxy.inspect(container)['Config']['Image']
                 add(f'image_{service}', bool(expected_image) and observed == expected_image,
@@ -6379,7 +6374,7 @@ def verify_deployment(args) -> dict:
             'releaseBuiltAt': manifest.get('builtAt'), 'checkedAt': utc_now(), 'checks': checks,
             'bundledInputs': _bundled_input_status(manifest), 'runtimeIntelligence': runtime_intelligence,
             'feedWarnings': feed_warnings,
-            'limits': ['Unauthenticated Sharkd upgrade checks routing/auth only; an authenticated session is still required.',
+            'limits': ['Unauthenticated /sharkd WebSocket upgrade checks routing/auth only; an authenticated session is still required.',
                        'CloudFront publication and VPC origin identity must be checked with AWS evidence.']}
 
 

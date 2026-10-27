@@ -13,7 +13,7 @@ from scripts import render_compose
 def test_evidence_runner_is_pinned_isolated_and_rollback_compatible(tmp_path, with_runner):
     manifest = {"deploymentProfiles": {"saas": {"staticFrontend": True}}, "images": {
         key: f"repo/{key}@sha256:{'a' * 64}"
-        for key in ["backend", "worker", "sharkd", "egress-ironproxy", "egress-firewall"]
+        for key in ["backend", "worker", "egress-ironproxy", "egress-firewall"]
     }}
     if with_runner:
         manifest["images"]["agent-cli-runner"] = f"repo/runner@sha256:{'b' * 64}"
@@ -57,9 +57,9 @@ def _write_template(path):
     image: "{{ postgres_image }}"
   redis:
     image: "{{ redis_image }}"
-  sharkd:
-    image: "{{ sharkd_image }}"
-    {{ sharkd_network_exposure }}
+  packet-gateway:
+    image: "{{ worker_image }}"
+    {{ packet_gateway_network_exposure }}
   egress-dns:
     image: "{{ egress_dns_image }}"
   egress-ironproxy:
@@ -83,7 +83,6 @@ def test_saas_static_frontend_manifest_omits_frontend_service(tmp_path):
                 "images": {
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
-                    "sharkd": "repo/sharkd:1",
                     "egress-ironproxy": "repo/ironproxy:1",
                     "egress-firewall": "repo/firewall:1",
                     "egress-dns": "repo/dns:1",
@@ -110,7 +109,7 @@ def test_saas_static_frontend_manifest_omits_frontend_service(tmp_path):
     rendered = output_path.read_text(encoding="utf-8")
     assert "  frontend:" not in rendered
     assert "repo/backend:1" in rendered
-    assert 'ports:\n      - "4448:4448"' in rendered
+    assert 'ports:\n      - "4448:8092"' in rendered
     assert 'expose:\n      - "4448"' not in rendered
 
 
@@ -125,7 +124,6 @@ def test_onprem_manifest_still_requires_frontend_image(tmp_path):
                 "images": {
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
-                    "sharkd": "repo/sharkd:1",
                     "egress-ironproxy": "repo/ironproxy:1",
                     "egress-firewall": "repo/firewall:1",
                     "egress-dns": "repo/dns:1",
@@ -163,7 +161,6 @@ def test_rendered_onprem_compose_uses_journald_logging(tmp_path):
                     "frontend": "repo/frontend:1",
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
-                    "sharkd": "repo/sharkd:1",
                     "egress-ironproxy": "repo/ironproxy:1",
                     "egress-firewall": "repo/firewall:1",
                     "egress-dns": "repo/dns:1",
@@ -188,7 +185,7 @@ def test_rendered_onprem_compose_uses_journald_logging(tmp_path):
     rendered = output_path.read_text(encoding="utf-8")
     assert "x-packetsafari-journald-logging:" in rendered
     assert "driver: journald" in rendered
-    assert 'expose:\n      - "4448"' in rendered
+    assert 'expose:\n      - "8092"' in rendered
     assert 'ports:\n      - "4448:4448"' not in rendered
     assert 'tag: "packetsafari/{{.Name}}/{{.ID}}"' in rendered
     assert rendered.count("logging: *packetsafari-journald-logging") >= 10
@@ -207,7 +204,6 @@ def test_onprem_backend_and_worker_share_persistent_codex_runtime(tmp_path):
                     "frontend": "repo/frontend:1",
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
-                    "sharkd": "repo/sharkd:1",
                     "egress-ironproxy": "repo/ironproxy:1",
                     "egress-firewall": "repo/firewall:1",
                     "egress-dns": "repo/dns:1",
@@ -255,7 +251,7 @@ def test_onprem_backend_and_worker_share_persistent_codex_runtime(tmp_path):
     ) in rendered
 
 
-def test_onprem_services_share_persistent_bounded_ids_cache(tmp_path):
+def test_onprem_packet_gateway_runs_from_worker_image_with_storage(tmp_path):
     manifest_path = tmp_path / "manifest.json"
     output_path = tmp_path / "compose.yml"
     template_path = Path(__file__).resolve().parents[1] / "templates" / "docker-compose.onprem.yml.tpl"
@@ -266,7 +262,6 @@ def test_onprem_services_share_persistent_bounded_ids_cache(tmp_path):
                     "frontend": "repo/frontend:1",
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
-                    "sharkd": "repo/sharkd:1",
                     "egress-ironproxy": "repo/ironproxy:1",
                     "egress-firewall": "repo/firewall:1",
                     "egress-dns": "repo/dns:1",
@@ -287,17 +282,18 @@ def test_onprem_services_share_persistent_bounded_ids_cache(tmp_path):
     ) == 0
 
     rendered = output_path.read_text(encoding="utf-8")
-    cache_path = "/storage/runtime/sharkd-ids-cache"
     storage_init = rendered.split("\n  storage-init:", 1)[1].split("\n  backend:", 1)[0]
     backend = rendered.split("\n  backend:", 1)[1].split("\n  worker:", 1)[0]
     worker = rendered.split("\n  worker:", 1)[1].split("\n  postgres:", 1)[0]
-    sharkd = rendered.split("\n  sharkd:", 1)[1].split("\n  egress-dns:", 1)[0]
+    gateway = rendered.split("\n  packet-gateway:", 1)[1].split("\n  audit-forwarder:", 1)[0]
 
-    assert "runtime/sharkd-ids-cache" in storage_init
-    assert f"SHARKD_IDS_SHARED_CACHE_DIR: {cache_path}" in backend
-    assert f"SHARKD_IDS_SHARED_CACHE_DIR: {cache_path}" in worker
-    assert f"SHARKD_IDS_CACHE_DIR: {cache_path}" in sharkd
-    assert f"SHARKD_IDS_SHARED_CACHE_DIR: {cache_path}" in sharkd
+    assert "sharkd" not in storage_init
+    assert "SHARKD_IDS_SHARED_CACHE_DIR" not in backend
+    assert "SHARKD_IDS_SHARED_CACHE_DIR" not in worker
+    assert 'image: "repo/worker:1"' in gateway
+    assert 'PACKETSAFARI_PACKET_GATEWAY_PORT: "8092"' in gateway
+    assert '"packetsafari.packet_gateway"' in gateway
+    assert 'expose:\n      - "8092"' in gateway
     assert "packetsafari-storage:/storage" in backend
     assert "packetsafari-storage:/storage" in worker
-    assert "packetsafari-storage:/storage" in sharkd
+    assert "packetsafari-storage:/storage" in gateway

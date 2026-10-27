@@ -21,7 +21,6 @@ DEFAULT_DATA_ROOT = Path.home() / "packetsafari-data"
 APP_SERVICES = {
     "frontend": "frontend-production",
     "backend": "backend-production",
-    "sharkd": "sharkd-production",
     "agent-cli-runner": "agent-cli-runner-production",
 }
 APP_DOCKERFILE_SERVICES = {

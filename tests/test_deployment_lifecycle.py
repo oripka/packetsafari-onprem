@@ -56,14 +56,14 @@ def test_failed_activation_can_reuse_only_unchanged_unconfigured_proxy(tmp_path)
         initialize_bootstrap_proxy(tmp_path, {**policy, 'trustedCidrs': ['192.0.2.11/32']})
 
 
-def test_bootstrap_sharkd_failure_restores_compose_and_removes_marker(tmp_path, monkeypatch):
+def test_bootstrap_gateway_failure_restores_compose_and_removes_marker(tmp_path, monkeypatch):
     current = tmp_path / 'compose.yml'
     current.write_text('serving-compose')
     runtime = Runtime(tmp_path / 'rolling', current, ['docker', 'compose', '-f', str(current)])
     base = {'services': {'backend': {'image': 'backend', 'container_name': 'packetsafari-backend',
                                     'networks': {'app': {}}, 'ports': [{'target': 80, 'published': '8080'}]},
-                         'sharkd': {'image': 'sharkd', 'networks': {'app': {}},
-                                    'ports': [{'target': 4448, 'published': '4448'}]}},
+                         'packet-gateway': {'image': 'worker', 'networks': {'app': {}},
+                                            'ports': [{'target': 8092, 'published': '4448'}]}},
             'networks': {'app': {}}}
     monkeypatch.setattr(runtime, 'validate_config', lambda _: None)
     monkeypatch.setattr(runtime, 'render', lambda _: None)
@@ -72,17 +72,17 @@ def test_bootstrap_sharkd_failure_restores_compose_and_removes_marker(tmp_path, 
 
     def compose(*args):
         calls.append(args)
-        if args[:4] == ('up', '-d', '--no-deps', 'sharkd') and not failed[0]:
+        if args[:4] == ('up', '-d', '--no-deps', 'packet-gateway') and not failed[0]:
             failed[0] = True
-            raise RuntimeError('simulated Sharkd startup failure')
+            raise RuntimeError('simulated gateway startup failure')
         return ''
 
     monkeypatch.setattr(runtime, 'dc', compose)
     monkeypatch.setattr('packetsafari_onprem.rolling_update.proxy.docker',
                         lambda *a, **kw: SimpleNamespace(returncode=0))
-    with pytest.raises(RuntimeError, match='simulated Sharkd'):
+    with pytest.raises(RuntimeError, match='simulated gateway'):
         bootstrap(runtime, base, proxy_name='packetsafari-deployment-proxy', proxy_image='proxy')
-    assert ('up', '-d', '--no-deps', 'sharkd') in calls
+    assert ('up', '-d', '--no-deps', 'packet-gateway') in calls
     assert current.read_text() == 'serving-compose'
     assert not runtime.stack_file.exists()
 

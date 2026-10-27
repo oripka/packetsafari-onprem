@@ -23,19 +23,18 @@ def test_generations_isolate_routes_sockets_and_network_policy_addresses():
     original = base()
     stack = {'active': 'backend', 'images': {'backend': 'blue', 'backend-green': 'green'},
              'proxyImage': 'proxy', 'proxyName': 'proxy', 'ports': [{'target': 8080, 'published': '8080'}],
-             'sharkdPorts': [{'target': 4448, 'published': '4448'}],
+             'gatewayPorts': [{'target': 8092, 'published': '4448'}],
              'fleetBases': {'backend': original, 'backend-green': copy.deepcopy(original)}}
     config = fleet.configuration(stack, Path('/runtime'))
     green = config['services']['worker-green']
-    assert green['environment']['PACKETSAFARI_CAPTURE_SHARKD_HOST'] == 'sharkd-green'
     assert 'agent-stream-gateway-green' in green['environment']['NO_PROXY'].split(',')
-    assert 'sharkd-green' in green['environment']['no_proxy'].split(',')
+    assert 'packet-gateway-green' in green['environment']['no_proxy'].split(',')
     assert green['volumes'][0]['source'] == 'runner-green'
     assert config['services']['worker']['volumes'][0]['source'] == 'runner'
     assert config['services']['agent-cli-runner-green']['volumes'][0]['source'] == 'runner-green'
     assert config['services']['agent-cli-runner-green']['network_mode'] == 'none'
     assert config['services']['backend-green']['environment']['PACKETSAFARI_AGENT_GATEWAY_HOST'] == 'agent-stream-gateway-green'
-    assert config['services']['sharkd-green']['ports'] == []
+    assert config['services']['packet-gateway-green']['ports'] == []
     assert len(config['services']['deployment-proxy']['ports']) == 2
     assert green['profiles'] == ['rolling-inactive']
     assert original['services']['worker']['volumes'][0]['source'] == 'runner'
@@ -194,9 +193,9 @@ def test_readiness_uses_configurable_default_timeout(monkeypatch):
     assert fleet.READY_TIMEOUT >= 300
     runtime = SimpleNamespace(compose_file='compose', stack_file='stack', container=lambda _: 'container')
     monkeypatch.setattr(fleet, 'read', lambda path: {'proxyName': 'proxy'} if path == 'stack' else
-                        {'services': {'sharkd-green': {'image': 'image'}}})
+                        {'services': {'packet-gateway-green': {'image': 'image'}}})
     monkeypatch.setattr(fleet.proxy, 'inspect', lambda _: {'Id': 'image', 'Image': 'image',
                                                            'State': {'Running': True, 'Health': {'Status': 'starting'}}})
     monkeypatch.setattr(fleet, 'READY_TIMEOUT', 0)
     with pytest.raises(RuntimeError, match='readiness timed out'):
-        fleet.ready(runtime, ['sharkd-green'])
+        fleet.ready(runtime, ['packet-gateway-green'])

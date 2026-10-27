@@ -4,7 +4,7 @@
 172.20.0.11 redis redis.svc.packetsafari.internal
 172.20.0.20 backend backend.svc.packetsafari.internal
 172.20.0.21 worker worker.svc.packetsafari.internal
-172.20.0.23 sharkd sharkd.svc.packetsafari.internal
+172.20.0.23 packet-gateway packet-gateway.svc.packetsafari.internal
 172.20.0.24 init init.svc.packetsafari.internal
 172.20.0.24 storage-init storage-init.svc.packetsafari.internal
 172.20.0.30 frontend frontend.svc.packetsafari.internal

@@ -27,7 +27,8 @@ def test_sizing_plan_leaves_index_concurrency_runtime_sized(monkeypatch, tmp_pat
     assert env["PACKETSAFARI_MAINTENANCE_STORAGE_CLEANUP_RESCHEDULE_ENABLED"] == "true"
     assert "MAINTENANCE_STORAGE_CLEANUP_RESCHEDULE_ENABLED" not in env
     assert plan["services"]["worker"]["cpus"] == 24.0
-    assert plan["services"]["sharkd"]["cpus"] == 17.5
+    assert plan["services"]["packet-gateway"]["cpus"] == 17.5
+    assert env["PACKETSAFARI_GATEWAY_ENGINE_MAX_PROCESSES"] == "16"
     for service in plan["services"].values():
         assert service["memoryLimited"] is False
         assert "memLimit" not in service
@@ -212,7 +213,7 @@ def test_sizing_compose_resolves_worker_concurrency_at_container_start(tmp_path)
     plan = {
         "services": {
             name: {"cpus": 1, "memoryLimited": False}
-            for name in ("frontend", "backend", "worker", "postgres", "redis", "sharkd", "audit-forwarder")
+            for name in ("frontend", "backend", "worker", "postgres", "redis", "packet-gateway", "audit-forwarder")
         },
         "env": {},
     }
@@ -238,7 +239,7 @@ def test_sizing_compose_omits_frontend_when_base_compose_has_no_frontend(tmp_pat
     plan = {
         "services": {
             name: {"cpus": 1, "memoryLimited": False}
-            for name in ("frontend", "backend", "worker", "postgres", "redis", "sharkd", "audit-forwarder")
+            for name in ("frontend", "backend", "worker", "postgres", "redis", "packet-gateway", "audit-forwarder")
         },
         "env": {},
     }

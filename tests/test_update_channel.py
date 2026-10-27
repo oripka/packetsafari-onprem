@@ -237,7 +237,7 @@ def test_ensure_journald_retention_config_writes_bounded_policy(tmp_path, monkey
 def test_docker_compose_stop_preserves_service_grace_periods(monkeypatch, tmp_path):
     layout = operations.runtime_layout(str(tmp_path), str(tmp_path))
     operations.ensure_runtime_dirs(layout)
-    layout.compose_file.write_text("services:\n  sharkd:\n", encoding="utf-8")
+    layout.compose_file.write_text("services:\n  packet-gateway:\n", encoding="utf-8")
     calls: list[tuple[list[str], dict[str, object]]] = []
 
     def fake_run(command, **kwargs):
@@ -245,11 +245,11 @@ def test_docker_compose_stop_preserves_service_grace_periods(monkeypatch, tmp_pa
 
     monkeypatch.setattr(operations.subprocess, "run", fake_run)
 
-    operations.docker_compose_stop(layout, services=["sharkd"], timeout=120)
+    operations.docker_compose_stop(layout, services=["packet-gateway"], timeout=120)
 
     assert len(calls) == 1
     command, kwargs = calls[0]
-    assert command[-2:] == ["stop", "sharkd"]
+    assert command[-2:] == ["stop", "packet-gateway"]
     assert "-t" not in command
     assert kwargs == {"check": True, "timeout": 120, "cwd": None}
 
@@ -257,21 +257,21 @@ def test_docker_compose_stop_preserves_service_grace_periods(monkeypatch, tmp_pa
 def test_docker_compose_stop_kills_services_after_host_watchdog(monkeypatch, tmp_path):
     layout = operations.runtime_layout(str(tmp_path), str(tmp_path))
     operations.ensure_runtime_dirs(layout)
-    layout.compose_file.write_text("services:\n  sharkd:\n", encoding="utf-8")
+    layout.compose_file.write_text("services:\n  packet-gateway:\n", encoding="utf-8")
     calls: list[tuple[list[str], dict[str, object]]] = []
 
     def fake_run(command, **kwargs):
         calls.append((list(command), dict(kwargs)))
-        if command[-2:] == ["stop", "sharkd"]:
+        if command[-2:] == ["stop", "packet-gateway"]:
             raise operations.subprocess.TimeoutExpired(command, kwargs["timeout"])
 
     monkeypatch.setattr(operations.subprocess, "run", fake_run)
 
-    operations.docker_compose_stop(layout, services=["sharkd"], timeout=120)
+    operations.docker_compose_stop(layout, services=["packet-gateway"], timeout=120)
 
     assert [command[-2:] for command, _ in calls] == [
-        ["stop", "sharkd"],
-        ["kill", "sharkd"],
+        ["stop", "packet-gateway"],
+        ["kill", "packet-gateway"],
     ]
     assert calls[1][1] == {"check": True, "cwd": None}
 
@@ -426,7 +426,6 @@ def test_services_with_changed_images_only_returns_changed_service_images():
         "images": {
             "frontend": "repo/frontend:1",
             "backend": "repo/backend:1",
-            "sharkd": "repo/sharkd:1",
             "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:1",
             "egress-dns": "repo/dns:1",
@@ -436,24 +435,23 @@ def test_services_with_changed_images_only_returns_changed_service_images():
         "images": {
             "frontend": "repo/frontend:1",
             "backend": "repo/backend:2",
-            "sharkd": "repo/sharkd:1",
             "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:1",
             "egress-dns": "repo/dns:1",
         }
     }
 
-    # The gateway inherits backend unless the manifest pins it independently.
-    assert operations._services_with_changed_images(active, target) == ["backend", "worker", "agent-stream-gateway"]
+    # The stream gateway inherits backend and the packet gateway inherits worker
+    # (which inherits backend here) unless the manifest pins them independently.
+    assert operations._services_with_changed_images(active, target) == ["backend", "worker", "agent-stream-gateway", "packet-gateway"]
 
 
-def test_services_with_changed_images_keeps_unchanged_sharkd_and_firewall_out():
+def test_services_with_changed_images_keeps_unchanged_gateway_and_firewall_out():
     active = {
         "images": {
             "frontend": "repo/frontend:1",
             "backend": "repo/backend:1",
             "worker": "repo/worker:1",
-            "sharkd": "repo/sharkd:1",
             "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:1",
             "egress-dns": "repo/dns:1",
@@ -464,7 +462,6 @@ def test_services_with_changed_images_keeps_unchanged_sharkd_and_firewall_out():
             "frontend": "repo/frontend:2",
             "backend": "repo/backend:1",
             "worker": "repo/worker:1",
-            "sharkd": "repo/sharkd:1",
             "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:2",
             "egress-dns": "repo/dns:1",
@@ -693,7 +690,7 @@ def test_upgrade_pulls_target_images_before_stopping_changed_services(monkeypatc
         assert set(stop.removeprefix("stop:").split(",")) == set(operations.BACKUP_QUIESCED_SERVICES)
         assert calls.index(stop) < calls.index("backup") < calls.index("migrate")
     else:
-        assert stop == "stop:backend,worker,agent-stream-gateway"
+        assert stop == "stop:backend,worker,agent-stream-gateway,packet-gateway"
     assert calls.index("health") < calls.index("doctor:1")
     assert calls.index("health") < calls.index("agent_stream_gateway")
     assert calls.index("agent_stream_gateway") < calls.index("doctor:1")

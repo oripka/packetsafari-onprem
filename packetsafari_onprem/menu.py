@@ -619,7 +619,7 @@ def _run_healthcheck(ctx: MenuContext) -> None:
         return
     _clear()
     _terminal_header("Healthcheck", ctx)
-    print("Checking product readiness, services, gateway, sharkd, intelligence updates and image retention…")
+    print("Checking product readiness, services, gateways, intelligence updates and image retention…")
     try:
         ctx.health_check_state = "checking"
         doctor = doctor_deployment(_operation_args(ctx))
@@ -1074,7 +1074,7 @@ def _overview_items(_ctx: MenuContext) -> list[MenuItem]:
         MenuItem("Deployment details", "Inspect installed version, last action, rollback mode, sizing and managed paths.", action=_show_deployment_details),
         MenuItem("Recent activity", "Inspect the latest operation, helper phase and rollback outcome.", action=_show_activity),
         MenuItem("Check release channel", "Explicitly resolve the configured channel and compare application and ops-tool versions.", action=_check_update),
-        MenuItem("Run healthcheck", "Check product readiness, services, gateway, sharkd, intelligence state and image retention.", action=_run_healthcheck),
+        MenuItem("Run healthcheck", "Check product readiness, services, gateways, intelligence state and image retention.", action=_run_healthcheck),
     ]
 
 
@@ -1092,7 +1092,7 @@ def _update_items(_ctx: MenuContext) -> list[MenuItem]:
 def _health_items(_ctx: MenuContext) -> list[MenuItem]:
     return [
         MenuItem("Run healthcheck", "Readiness checks plus safe PacketSafari image-retention guidance.", action=_run_healthcheck),
-        MenuItem("Run deployment doctor", "Inspect required configuration, HTTP readiness, Compose, gateway, sharkd and intelligence checks.", action=_run_doctor),
+        MenuItem("Run deployment doctor", "Inspect required configuration, HTTP readiness, Compose, gateway and intelligence checks.", action=_run_doctor),
         MenuItem("View recent logs", "Read bounded recent logs from a selected PacketSafari container.", action=_backend_logs),
         MenuItem("Restart one service", "Restart a selected Compose service.", action=_restart_service),
         MenuItem("Restart full stack", "Restart every service in the detected PacketSafari deployment.", action=_restart_stack, danger=True),

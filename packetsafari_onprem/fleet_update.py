@@ -15,9 +15,9 @@ from . import workload_drain
 from .schema_upgrade import plan as schema_plan
 from .rolling_update import read, save, compose_config
 
-COHORT = ('backend', 'worker', 'agent-stream-gateway', 'agent-cli-runner', 'sharkd')
+COHORT = ('backend', 'worker', 'agent-stream-gateway', 'agent-cli-runner', 'packet-gateway')
 GREEN_IP = {'backend': '172.20.0.27', 'worker': '172.20.0.28',
-            'agent-stream-gateway': '172.20.0.29', 'sharkd': '172.20.0.31'}
+            'agent-stream-gateway': '172.20.0.29', 'packet-gateway': '172.20.0.31'}
 
 
 def pin_release(runtime, manifest_path):
@@ -142,7 +142,6 @@ def configuration(stack, directory):
             if logical in ('backend', 'worker'):
                 environment.update(POSTGRES_AUTO_RUN_MIGRATIONS='false',
                                    PACKETSAFARI_INITIALIZE_DATABASE_ENABLED='false',
-                                   PACKETSAFARI_CAPTURE_SHARKD_HOST=name('sharkd', slot),
                                    PACKETSAFARI_AGENT_GATEWAY_HOST=name('agent-stream-gateway', slot),
                                    PACKETSAFARI_WORKER_BACKEND_STARTUP_URL=f'http://{name("backend", slot)}/api/v2/system/live')
                 environment['AI_AGENT_STREAM_GATEWAY_INTERNAL_URL'] = f'http://{name("agent-stream-gateway", slot)}:8091'
@@ -320,8 +319,8 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         validate_shared(old_base, target_base)
         if 'frontend' in old_base['services']:
             raise ValueError('Frontend container overlap is not yet qualified; explicit maintenance required')
-        if not stack.get('sharkdPorts') and old_base['services']['sharkd'].get('ports'):
-            raise ValueError('Sharkd public port must be transferred to the deployment proxy before fleet updates')
+        if not stack.get('gatewayPorts') and old_base['services']['packet-gateway'].get('ports'):
+            raise ValueError('Packet gateway public port must be transferred to the deployment proxy before fleet updates')
         if set(read(runtime.directory / 'proxy/state.json').get('retiringWorkers', [])) & proxy.workers(stack['proxyName']):
             raise RuntimeError('Previous proxy connections are still draining')
         active = stack['active']
@@ -386,13 +385,13 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         save(runtime.journal_file, journal)
     if journal['phase'] == 'switching':
         receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], runtime.container(candidate),
-                               sharkd=runtime.container(name('sharkd', candidate)), drain_timeout=0)
+                               gateway=runtime.container(name('packet-gateway', candidate)), drain_timeout=0)
         journal.update(phase='verifying', receipt=receipt)
         staged['active'] = candidate
         save(runtime.stack_file, staged)
         save(runtime.compose_file, configuration(staged, runtime.directory))
         save(runtime.journal_file, journal)
-        print('Generation update: API and Sharkd traffic switched; verifying before draining old jobs', file=sys.stderr, flush=True)
+        print('Generation update: API and packet gateway traffic switched; verifying before draining old jobs', file=sys.stderr, flush=True)
     if journal['phase'] == 'verifying':
         try:
             verify()
@@ -407,7 +406,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
             proxy.docker('update', '--restart=always', runtime.container(name('worker', original)))
             ready(runtime, [name('worker', original)], timeout)
         receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], journal['oldContainers']['backend'],
-                               sharkd=journal['oldContainers']['sharkd'], drain_timeout=0)
+                               gateway=journal['oldContainers']['packet-gateway'], drain_timeout=0)
         staged['active'] = original
         journal.update(phase='draining', rollback=True, receipt=receipt, retiringSlot=candidate,
                        oldContainers=journal['candidateContainers'],

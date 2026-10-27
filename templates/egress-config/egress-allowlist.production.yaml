@@ -215,7 +215,7 @@
     "redis": {
       "egress_mode": "no-egress-expected"
     },
-    "sharkd": {
+    "packet-gateway": {
       "egress_mode": "no-egress-expected"
     },
     "worker": {

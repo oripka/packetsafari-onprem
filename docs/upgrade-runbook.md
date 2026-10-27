@@ -17,7 +17,7 @@ Recommended small-production baseline:
 - RAM: 16 GiB
 - Disk: 200 GiB root or data volume
 
-Large PCAP imports are CPU-bound during sharkd/index work and memory-sensitive during worker materialization. For frequent large captures, use 4-8 vCPU and 32 GiB RAM or larger, then run `packetsafari-ops tune --apply` after host resizing. If the host was resized but tuning was not reapplied, `packetsafari-ops status`, `update`, `upgrade`, and `tune` surface a stale-sizing warning with the saved and current host shape.
+Large PCAP imports are CPU-bound during engine/index work and memory-sensitive during worker materialization. For frequent large captures, use 4-8 vCPU and 32 GiB RAM or larger, then run `packetsafari-ops tune --apply` after host resizing. If the host was resized but tuning was not reapplied, `packetsafari-ops status`, `update`, `upgrade`, and `tune` surface a stale-sizing warning with the saved and current host shape.
 
 Install required packages:
 
@@ -38,7 +38,7 @@ Expose only the ports needed for the deployment:
 - `8080/tcp` for backend health/API if accessed directly
 
 The frontend proxies browser WebSocket traffic from the same-origin `/sharkd`
-path to the internal sharkd service. Do not expose `4448/tcp` publicly. Set
+path to the internal packet gateway service. Do not expose `4448/tcp` publicly. Set
 `NUXT_PUBLIC_SHARKD_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.
@@ -301,7 +301,7 @@ Celery consumer for the `security` queue before promotion. Because that
 consumer starts the intelligence scheduler asynchronously, the upgrade grants
 only the security-consumer and intelligence-update checks a bounded startup
 grace period using the configured health timeout. Missing configuration and
-unhealthy backend, gateway, Sharkd, or Compose checks still fail immediately.
+unhealthy backend, gateway, or Compose checks still fail immediately.
 A timeout reports the underlying feed, scheduler, or consumer details instead
 of only the check name.
 
@@ -372,7 +372,6 @@ packetsafari-10.0.1-offline.tar.zst
   images/
     frontend.tar.zst
     backend.tar.zst
-    sharkd.tar.zst
     redis.tar.zst
     postgres.tar.zst
   image-metadata.json

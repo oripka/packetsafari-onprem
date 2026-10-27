@@ -54,9 +54,9 @@ def long(seconds):
         from online_schema_fixture import prepare_images
         images, schema = prepare_images(root, online)
     services = {}
-    addresses = {'backend': 20, 'worker': 21, 'agent-stream-gateway': 22, 'sharkd': 23}
+    addresses = {'backend': 20, 'worker': 21, 'agent-stream-gateway': 22, 'packet-gateway': 23}
     for logical in fleet.COHORT:
-        port = 4448 if logical == 'sharkd' else 80
+        port = 8092 if logical == 'packet-gateway' else 80
         services[logical] = {'image': images['blue'], 'container_name': project+'-'+logical,
             'entrypoint': [], 'working_dir': '/fixture', 'command': ['python3', '/backend.py'],
             'environment': {'SLOT': 'blue', 'PORT': str(port), 'PYTHONPATH': '/fixture'},
@@ -90,14 +90,14 @@ worker_wait
         services['postgres'] = {'image': proxy.inspect('postgres')['Image'], 'container_name': project+'-postgres',
             'networks': {'app': {'ipv4_address': '172.20.0.10'}},
             'environment': {'POSTGRES_HOST_AUTH_METHOD': 'trust'}}
-    for logical in ('backend', 'agent-stream-gateway', 'sharkd'):
+    for logical in ('backend', 'agent-stream-gateway', 'packet-gateway'):
         port = services[logical]['environment']['PORT']
         services[logical]['healthcheck'] = {'test': ['CMD', 'python3', '-c', f'import urllib.request; urllib.request.urlopen("http://127.0.0.1:{port}/api/v2/health", timeout=1)'], 'interval': '1s', 'timeout': '2s', 'retries': 3}
     base = {'services': services, 'networks': {'app': {'ipam': {'config': [{'subnet': '172.20.0.0/24'}]}}}, 'volumes': {}}
     stack = {'active': 'backend', 'images': {'backend': images['blue'], 'backend-green': images['blue']},
              'proxyImage': proxy.PROXY_IMAGE, 'proxyName': project+'-proxy',
              'ports': [{'target': 8080, 'host_ip': '127.0.0.1'}],
-             'sharkdPorts': [{'target': 4448, 'host_ip': '127.0.0.1'}],
+             'gatewayPorts': [{'target': 8092, 'host_ip': '127.0.0.1'}],
              'fleetBases': {'backend': base, 'backend-green': copy.deepcopy(base)}}
     # Avoid the real dev subnet while exercising the actual production renderer.
     original_configuration = fleet.configuration
@@ -123,7 +123,7 @@ worker_wait
                 time.sleep(.1)
             proxy.docker('exec', runtime.container('backend'), '/usr/bin/env',
                 'PACKETSAFARI_SKIP_SERVICE_INIT=true', 'python3', '/app/scripts/sql_storage_upgrade.py', 'upgrade', 'head')
-        proxy.switch(root/'proxy', stack['proxyName'], runtime.container('backend'), sharkd=runtime.container('sharkd'))
+        proxy.switch(root/'proxy', stack['proxyName'], runtime.container('backend'), gateway=runtime.container('packet-gateway'))
         port = int(runtime.dc('port', 'deployment-proxy', '8080').rsplit(':', 1)[1])
         def poll():
             while not stop.is_set():
@@ -289,7 +289,7 @@ worker_wait
             response = connection.getresponse()
             assert response.status == 503
             response.read()
-        assert proxy.inspect(runtime.container('sharkd-green'))['State']['Running']
+        assert proxy.inspect(runtime.container('packet-gateway-green'))['State']['Running']
         try:
             maintenance.deploy(runtime, **kwargs, timeout=60)
             raise AssertionError('Injected startup failure did not propagate')

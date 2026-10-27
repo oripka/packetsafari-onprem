@@ -98,9 +98,9 @@ def compose_config(base, stack, directory):
                  'target': '/etc/packetsafari-proxy', 'read_only': True}],
         'command': ['nginx', '-g', 'daemon off;', '-c', '/etc/packetsafari-proxy/nginx.conf'],
     }
-    if stack.get('sharkdPorts'):
-        services['deployment-proxy']['ports'] = [*stack['ports'], *stack['sharkdPorts']]
-        services['sharkd']['ports'] = []
+    if stack.get('gatewayPorts'):
+        services['deployment-proxy']['ports'] = [*stack['ports'], *stack['gatewayPorts']]
+        services['packet-gateway']['ports'] = []
     if 'frontend' in services:
         services['frontend'].setdefault('environment', {})['NUXT_INTERNAL_API_BASE'] = 'http://deployment-proxy:8080'
     return config
@@ -265,7 +265,7 @@ def manage_host(args):
                 raise ValueError('Container-fronted deployments do not yet have a qualified generation drain contract')
             from .workload_drain import begin_worker
             begin_worker(runtime.container('worker'))
-            if any(value not in policy for value in ('worker-green:172.20.0.28', 'agent-stream-gateway-green:172.20.0.29', 'sharkd-green:172.20.0.31')):
+            if any(value not in policy for value in ('worker-green:172.20.0.28', 'agent-stream-gateway-green:172.20.0.29', 'packet-gateway-green:172.20.0.31')):
                 raise ValueError('Install the full-generation firewall policy before activation')
         result = bootstrap(runtime, base, proxy_name='packetsafari-deployment-proxy', proxy_image=proxy_image, ingress=ingress)
         stack = read(runtime.stack_file)
@@ -287,11 +287,11 @@ def bootstrap_stack(base, *, proxy_name, proxy_image):
     image = backend['image']
     stack = {'active': 'backend', 'images': {'backend': image, 'backend-green': image},
              'ports': ports, 'proxyImage': proxy_image, 'proxyName': proxy_name}
-    sharkd_ports = base['services'].get('sharkd', {}).get('ports', [])
-    if sharkd_ports:
-        if any(int(port['target']) != 4448 for port in sharkd_ports):
-            raise ValueError('Unexpected Sharkd published port; cannot transfer it safely')
-        stack['sharkdPorts'] = sharkd_ports
+    gateway_ports = base['services'].get('packet-gateway', {}).get('ports', [])
+    if gateway_ports:
+        if any(int(port['target']) != 8092 for port in gateway_ports):
+            raise ValueError('Unexpected packet gateway published port; cannot transfer it safely')
+        stack['gatewayPorts'] = gateway_ports
     return stack
 
 
@@ -352,7 +352,7 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
     if runtime.stack_file.exists():
         raise ValueError('Rolling runtime already enabled')
     stack = bootstrap_stack(base, proxy_name=proxy_name, proxy_image=proxy_image)
-    sharkd_ports = stack.get('sharkdPorts')
+    gateway_ports = stack.get('gatewayPorts')
     runtime.validate_config(compose_config(base, stack, directory))
     if 'frontend' not in base['services']:
         from .fleet_update import configuration
@@ -368,8 +368,8 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
         if 'egress-firewall' in base['services']:
             runtime.dc('restart', 'egress-firewall')
         started = True
-        if sharkd_ports:
-            runtime.dc('up', '-d', '--no-deps', 'sharkd')
+        if gateway_ports:
+            runtime.dc('up', '-d', '--no-deps', 'packet-gateway')
         runtime.dc('up', '-d', '--no-deps', 'backend', 'deployment-proxy')
         # The proxy master may still be starting after Compose returns.
         deadline = time.monotonic() + 15
@@ -382,7 +382,7 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
                     raise
                 time.sleep(.2)
         receipt = proxy.switch(directory / 'proxy', proxy_name, runtime.container('backend'),
-                               **({'sharkd': runtime.container('sharkd')} if sharkd_ports else {}))
+                               **({'gateway': runtime.container('packet-gateway')} if gateway_ports else {}))
         if 'frontend' in base['services']:
             runtime.dc('up', '-d', '--no-deps', 'frontend')
         return {'status': 'enabled', 'rollingUpdate': receipt}
@@ -391,7 +391,7 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
         if started:
             proxy.docker('stop', proxy_name, check=False)
             runtime.dc('up', '-d', '--no-deps', 'backend')
-            if sharkd_ports:
-                runtime.dc('up', '-d', '--no-deps', 'sharkd')
+            if gateway_ports:
+                runtime.dc('up', '-d', '--no-deps', 'packet-gateway')
         runtime.stack_file.unlink()
         raise

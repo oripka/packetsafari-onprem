@@ -84,8 +84,8 @@ services:
         condition: service_started
       agent-stream-gateway:
         condition: service_healthy
-      sharkd:
-        condition: service_started
+      packet-gateway:
+        condition: service_healthy
     networks:
       packetsafari:
         ipv4_address: 172.20.0.30
@@ -100,8 +100,8 @@ services:
       - "{{ runtime_env_path }}"
     environment:
       PACKETSAFARI_STORAGE_EXTERNAL_DIR: /storage
-      PACKETSAFARI_STORAGE_SUBDIRS: "upload upload/archive colorrules temporary avatars uploadchunk capture-agent anoncap agent-visual-reports admin intelligence intelligence/ja4 intelligence/suricata intelligence/suricata/rules intelligence/suricata/update intelligence/zeek intelligence/zeek/intel runtime runtime/sharkd-ids-cache logs analysis analysis/runtime analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine onprem onprem/state onprem/env onprem/secrets"
-      PACKETSAFARI_STORAGE_REPAIR_SUBDIRS: "uploadchunk upload/archive capture-agent anoncap agent-visual-reports runtime/sharkd-ids-cache analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine"
+      PACKETSAFARI_STORAGE_SUBDIRS: "upload upload/archive colorrules temporary avatars uploadchunk capture-agent anoncap agent-visual-reports admin intelligence intelligence/ja4 intelligence/suricata intelligence/suricata/rules intelligence/suricata/update runtime logs analysis analysis/runtime analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine onprem onprem/state onprem/env onprem/secrets"
+      PACKETSAFARI_STORAGE_REPAIR_SUBDIRS: "uploadchunk upload/archive capture-agent anoncap agent-visual-reports analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine"
     command:
       - /bin/bash
       - -lc
@@ -189,10 +189,6 @@ services:
       PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"
       POSTGRES_AUTO_RUN_MIGRATIONS: "false"
       PACKETSAFARI_RUNTIME_ES_DISABLED: "true"
-      PACKETSAFARI_CAPTURE_SHARKD_HOST: sharkd
-      PACKETSAFARI_CAPTURE_SHARKD_PORT: "4448"
-      PACKETSAFARI_CAPTURE_SHARKD_PROTOCOL: ws
-      SHARKD_IDS_SHARED_CACHE_DIR: /storage/runtime/sharkd-ids-cache
       PACKETSAFARI_SKIP_LEGACY_INDEX_BOOTSTRAP: "true"
       PACKETSAFARI_RUNTIME_TASK_QUEUE_REDIS_HOST: redis
       PACKETSAFARI_RUNTIME_TASK_QUEUE_REDIS_PORT: "6379"
@@ -213,7 +209,7 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,sharkd,storage-init,egress-ironproxy,egress-dns,.svc.packetsafari.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-gateway,storage-init,egress-ironproxy,egress-dns,.svc.packetsafari.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
@@ -246,8 +242,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
-      sharkd:
-        condition: service_started
       egress-dns:
         condition: service_started
       egress-ironproxy:
@@ -275,10 +269,6 @@ services:
       PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"
       POSTGRES_AUTO_RUN_MIGRATIONS: "false"
       PACKETSAFARI_RUNTIME_ES_DISABLED: "true"
-      PACKETSAFARI_CAPTURE_SHARKD_HOST: sharkd
-      PACKETSAFARI_CAPTURE_SHARKD_PORT: "4448"
-      PACKETSAFARI_CAPTURE_SHARKD_PROTOCOL: ws
-      SHARKD_IDS_SHARED_CACHE_DIR: /storage/runtime/sharkd-ids-cache
       PACKETSAFARI_SKIP_LEGACY_INDEX_BOOTSTRAP: "true"
       PACKETSAFARI_RUNTIME_TASK_QUEUE_REDIS_HOST: redis
       PACKETSAFARI_RUNTIME_TASK_QUEUE_REDIS_PORT: "6379"
@@ -301,7 +291,7 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,sharkd,storage-init,egress-ironproxy,egress-dns,.svc.packetsafari.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-gateway,storage-init,egress-ironproxy,egress-dns,.svc.packetsafari.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
@@ -353,7 +343,7 @@ services:
           --queues=index_priority --hostname=index-priority@%h &
         PIDS+=("$$!")
 
-        # Standard Security is one bounded Sharkd IDS request on a dedicated
+        # Standard Security is one bounded IDS request on a dedicated
         # durable queue, isolated from index-worker capacity and prefetch.
         PACKETSAFARI_CELERY_TASK_PROFILE=security celery -A packetsafari.celery_app worker \
           --loglevel="$${CELERY_INDEX_LOGLEVEL:-info}" --pool=solo \
@@ -397,8 +387,6 @@ services:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
-      sharkd:
         condition: service_started
       egress-dns:
         condition: service_started
@@ -477,31 +465,46 @@ services:
     dns:
       - 172.20.0.3
 
-  sharkd:
-    image: "{{ sharkd_image }}"
-    container_name: packetsafari-sharkd
+  packet-gateway:
+    image: "{{ worker_image }}"
+    container_name: packetsafari-packet-gateway
+    user: backendu
+    init: true
     restart: always
+    stop_grace_period: 15s
     logging: *packetsafari-journald-logging
-    stop_grace_period: 5s
     env_file:
       - "{{ runtime_env_path }}"
     environment:
-      SHARKD_JWT_SECRET: "${SHARKD_JWT_SECRET:?required}"
-      SHARKD_IDS_CACHE_DIR: /storage/runtime/sharkd-ids-cache
-      SHARKD_IDS_SHARED_CACHE_DIR: /storage/runtime/sharkd-ids-cache
-      SHARKD_IDS_ARTIFACT_ROOT: /storage/analysis/runtime/ids-alerts
-    {{ sharkd_network_exposure }}
+      PYTHONPATH: /app
+      PACKETSAFARI_RUNTIME_ROLE: packet_gateway
+      PACKETSAFARI_SKIP_SERVICE_INIT: "true"
+      PACKETSAFARI_STORAGE_EXTERNAL_DIR: /storage
+      PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"
+      PACKETSAFARI_NATIVE_BULK_ANALYSIS_OUTPUT_ROOT: /storage/analysis/runtime
+      PACKETSAFARI_PACKET_GATEWAY_PORT: "8092"
+      # Private engine processes per gateway; host sizing overrides this.
+      PACKETSAFARI_ENGINE_MAX_PROCESSES: "8"
+    command: ["python3", "-m", "packetsafari.packet_gateway"]
+    {{ packet_gateway_network_exposure }}
     healthcheck:
-      test: ["CMD-SHELL", "/bin/bash -lc 'exec 3<>/dev/tcp/127.0.0.1/4448'"]
-      interval: 5s
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import http.client,sys; c=http.client.HTTPConnection('127.0.0.1',8092,timeout=3); c.request('GET','/healthz'); r=c.getresponse(); r.read(1024); sys.exit(0 if 200 <= r.status < 300 else 1)\""
+        ]
+      interval: 10s
       timeout: 5s
-      retries: 20
+      retries: 6
+      start_period: 30s
     volumes:
       - packetsafari-storage:/storage
       - "{{ host_runtime_root }}:{{ container_runtime_root }}"
     depends_on:
       storage-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       egress-dns:
         condition: service_started
     networks:

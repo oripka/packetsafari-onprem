@@ -33,10 +33,12 @@ def _omit_frontend(manifest: dict, profile: str) -> bool:
     return _truthy(config.get("staticFrontend")) or _truthy(config.get("omitFrontendService"))
 
 
-def _sharkd_network_exposure(manifest: dict, profile: str) -> str:
+def _packet_gateway_network_exposure(manifest: dict, profile: str) -> str:
+    """Static SaaS publishes the browser packet endpoint (host 4448) itself; a
+    frontend container proxies /sharkd to the gateway's internal port."""
     if profile == "saas" and _omit_frontend(manifest, profile):
-        return 'ports:\n      - "4448:4448"'
-    return 'expose:\n      - "4448"'
+        return 'ports:\n      - "4448:8092"'
+    return 'expose:\n      - "8092"'
 
 
 def _remove_service_block(compose_text: str, service: str) -> str:
@@ -83,7 +85,6 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "redis_image": image_ref(images, "redis", "redis/redis-stack-server:latest"),
         "postgres_image": image_ref(images, "postgres", "postgres:16"),
-        "sharkd_image": image_ref(images, "sharkd"),
         "egress_dns_image": image_ref(
             images,
             "egress-dns",
@@ -96,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         "ironproxy_env_path": args.ironproxy_env_path,
         "host_runtime_root": args.host_runtime_root,
         "container_runtime_root": args.container_runtime_root,
-        "sharkd_network_exposure": _sharkd_network_exposure(manifest, args.profile),
+        "packet_gateway_network_exposure": _packet_gateway_network_exposure(manifest, args.profile),
         "worker_supervisor_init": (
             "source /app/scripts/worker_supervisor.sh" if (manifest.get('runtimeContract') or {}).get('workerDrainVersion') == 1 else
             'PIDS=(); shutdown() { kill -TERM "$${PIDS[@]}" 2>/dev/null || true; }; trap shutdown TERM INT'),
@@ -109,7 +110,6 @@ def main(argv: list[str] | None = None) -> int:
         "worker_image",
         "redis_image",
         "postgres_image",
-        "sharkd_image",
         "egress_dns_image",
         "egress_ironproxy_image",
         "egress_firewall_image",
