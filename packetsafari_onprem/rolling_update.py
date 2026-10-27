@@ -291,7 +291,9 @@ def bootstrap_stack(base, *, proxy_name, proxy_image):
     if gateway_ports:
         if any(int(port['target']) != 8092 for port in gateway_ports):
             raise ValueError('Unexpected packet gateway published port; cannot transfer it safely')
-        stack['gatewayPorts'] = gateway_ports
+        # The proxy serves the packet endpoint on its own 4448 listener (deployment_proxy.configuration) and
+        # routes it to the gateway's 8092, so the published host port keeps its number but targets 4448.
+        stack['gatewayPorts'] = [dict(port, target=4448) for port in gateway_ports]
     return stack
 
 
