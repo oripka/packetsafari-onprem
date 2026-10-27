@@ -314,9 +314,9 @@ The installed wrapper is written to `/opt/packetsafari/bin/packetsafari-ops` dur
   Failures retain the latest helper/recovery state instead of only displaying a
   generic command failure.
 - When `PACKETSAFARI_DATA_ROOT` or `~/packetsafari-data` exists, the menu defaults to that local dev layout. Otherwise it defaults to `/opt/packetsafari`.
-- Native onboarding uses the existing local `/api/v2/onprem/onboarding/*` APIs. The menu can show schema output and validate, save, or finalize pasted draft JSON directly from the terminal.
+- The setup wizard uses the local `/api/v2/onprem/onboarding/*` APIs (schema, draft, validate, finalize, ai-test). The **Setup & access** menu runs or resumes it and offers **Approve and test AI endpoint**; `onboard schema` still prints the raw schema for support.
 - Generated-capable internal deployment secrets are now registry-driven. The onboarding schema distinguishes generated-capable platform secrets from manual-only external credentials.
-- Finalizing onboarding writes the managed `runtime.env`, flips the deployment out of onboarding mode on the next restart, and then requires manual first-admin creation from inside the backend container.
+- Finalizing onboarding writes the managed `runtime.env` and flips the deployment out of onboarding mode on the next restart; the wizard performs that restart, waits for the doctor and creates the first administrator itself.
 - The public HTTPS URL entered during onboarding automatically owns the WebAuthn origin and relying-party ID; see `docs/passkeys.md` before enrolling passkeys or changing the hostname.
 - `update check` discovers the configured release-channel manifest and reports app and ops tooling availability.
   Current/target releases include their manifest bundling timestamp, UTC display
@@ -514,9 +514,9 @@ PostgreSQL and `/storage` from the external backup before serving traffic.
 
 ## First Admin Creation
 
-The first admin is not created during onboarding finalize.
-
-Create it manually from inside the backend container after finalize:
+The setup wizard creates the first administrator after finalize and restart.
+For recovery, or when setup was skipped, create it manually from inside the
+backend container:
 
 ```bash
 docker exec -it packetsafari-backend python3 /app/scripts/create_initial_admin.py --email admin@example.com
