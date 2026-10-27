@@ -29,7 +29,7 @@ APP_DOCKERFILE_SERVICES = {
 }
 IMAGE_REPOSITORY_PREFIX = "packetsafari"
 INFRA_IMAGES = {
-    "redis": "redis/redis-stack-server:latest",
+    "redis": "redis:8.2.9-bookworm@sha256:7d1e4ce8b9395088377ab382d1f6cfdbd13b3690795198a0399ab8d683064d6d",
     "postgres": "postgres:16",
     "egress-dns": "coredns/coredns:1.11.3@sha256:9caabbf6238b189a65d0d6e6ac138de60d6a1c419e5a341fbbb7c78382559c6e",
 }

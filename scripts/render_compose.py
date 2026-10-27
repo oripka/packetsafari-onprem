@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from packetsafari_onprem.storage import render_volume_block  # noqa: E402
+from packetsafari_onprem.compose_defaults import REDIS_PLAIN_IMAGE, REDIS_STACK_IMAGE, redis_command  # noqa: E402
 
 
 def image_ref(images: dict, key: str, default: str = "") -> str:
@@ -88,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         "agent_cli_runner_dependency": (
             "      agent-cli-runner:\n        condition: service_healthy" if agent_cli_image else ""
         ),
-        "redis_image": image_ref(images, "redis", "redis/redis-stack-server:latest"),
+        "redis_image": image_ref(images, "redis", REDIS_STACK_IMAGE if args.profile == "saas" else REDIS_PLAIN_IMAGE),
         "postgres_image": image_ref(images, "postgres", "postgres:16"),
         "egress_dns_image": image_ref(
             images,
@@ -104,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         "container_runtime_root": args.container_runtime_root,
         "packet_gateway_network_exposure": _packet_gateway_network_exposure(manifest, args.profile),
         "volume_definitions": render_volume_block(Path(args.data_root) if str(args.data_root or "").strip() else None),
+        "redis_command": redis_command(args.profile),
         "worker_supervisor_init": (
             "source /app/scripts/worker_supervisor.sh" if (manifest.get('runtimeContract') or {}).get('workerDrainVersion') == 1 else
             'PIDS=(); shutdown() { kill -TERM "$${PIDS[@]}" 2>/dev/null || true; }; trap shutdown TERM INT'),

@@ -159,6 +159,7 @@ def main() -> int:
     parser.add_argument("--release-public-key", help="Optional release-public.pem to include next to signed checksums.")
     parser.add_argument("--tooling-archive", help="Optional prebuilt packetsafari-onprem tooling archive to include.")
     parser.add_argument("--security-content-pack", help="Optional signed data-only security-content pack for air-gapped import.")
+    parser.add_argument("--model-profiles-dir", help="Directory of importable model profile JSON files (for example the app repo's configuration/model-profiles). Copied into model-profiles/ in the bundle.")
     parser.add_argument("--sign-key", help="Private key used to sign checksums.txt.")
     parser.add_argument("--no-pull", action="store_true", help="Use local Docker image tags without pulling them first.")
     parser.add_argument("--split-size-mb", type=int, default=0)
@@ -205,6 +206,18 @@ def main() -> int:
                 "path": str(content_target.relative_to(root)),
                 "sha256": sha256(content_target),
                 "activation": "explicit-import",
+            }
+            (root / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        if args.model_profiles_dir:
+            profiles_source = Path(args.model_profiles_dir).expanduser()
+            if not profiles_source.is_dir():
+                parser.error(f"Model profiles directory not found: {profiles_source}")
+            shutil.copytree(profiles_source, root / "model-profiles", dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("__pycache__", ".*"))
+            manifest["modelProfiles"] = {
+                "path": "model-profiles",
+                "files": sorted(str(path.relative_to(root)) for path in (root / "model-profiles").rglob("*.json")),
             }
             (root / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 

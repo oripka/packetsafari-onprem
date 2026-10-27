@@ -179,6 +179,10 @@ class RuntimeLayout:
         return self.runtime_root / "secrets"
 
     @property
+    def model_profiles_dir(self) -> Path:
+        return self.runtime_root / "model-profiles"
+
+    @property
     def storage_state_path(self) -> Path:
         return storage_contract.storage_state_path(self.state_dir)
 
@@ -1568,6 +1572,12 @@ def _build_sizing_plan(layout: RuntimeLayout, requested_profile: str) -> dict[st
     }
 
 
+def _sizing_redis_command(layout: RuntimeLayout) -> str:
+    from .compose_defaults import redis_command  # same rule as the base compose render
+
+    return redis_command(_active_deployment_profile(layout), maxmemory_env="PACKETSAFARI_REDIS_MAXMEMORY")
+
+
 def _render_sizing_compose(layout: RuntimeLayout, plan: dict[str, object]) -> str:
     services = plan.get("services") if isinstance(plan.get("services"), dict) else {}
     env = plan.get("env") if isinstance(plan.get("env"), dict) else {}
@@ -1712,7 +1722,7 @@ def _render_sizing_compose(layout: RuntimeLayout, plan: dict[str, object]) -> st
     ]
     redis_command = [
         "    command: >-",
-        "      sh -ec 'REDIS_PASSWORD=\"$${REDIS_PASSWORD:-$${PACKETSAFARI_RUNTIME_TASK_QUEUE_REDIS_PASSWORD:-$${PACKETSAFARI_RUNTIME_CACHE_REDIS_PASSWORD:-}}}\"; test -n \"$$REDIS_PASSWORD\"; exec /opt/redis-stack/bin/redis-server --dir /data --save \"3600 1 300 100 60 10000\" --loglevel warning --protected-mode no --requirepass \"$$REDIS_PASSWORD\" --maxmemory \"$${PACKETSAFARI_REDIS_MAXMEMORY:-1g}\" --maxmemory-policy allkeys-lru --loadmodule /opt/redis-stack/lib/rediscompat.so --loadmodule /opt/redis-stack/lib/redisearch.so MAXSEARCHRESULTS 10000 MAXAGGREGATERESULTS 10000 --loadmodule /opt/redis-stack/lib/rejson.so'",
+        "      " + _sizing_redis_command(layout),
     ]
 
     lines = [
@@ -5922,6 +5932,10 @@ def prepare_offline_bundle(
         target = manifest_destination or layout.target_release_manifest_path
         shutil.copy2(bundle_dir / "release-manifest.json", target.with_suffix(".source.json"))
         _write_json(target, manifest)
+        bundled_profiles = bundle_dir / "model-profiles"
+        if bundled_profiles.is_dir():
+            # Importable AI model profiles for Admin → AI settings → Manual model onboarding.
+            shutil.copytree(bundled_profiles, layout.model_profiles_dir, dirs_exist_ok=True)
 
         if install_license:
             explicit_license = str(getattr(args, "license", "") or "").strip()
@@ -6316,6 +6330,70 @@ except Exception as exc:
     return {**payload, "ok": bool(payload.get("ok", False))}
 
 
+def _backend_python_probe(layout: RuntimeLayout, probe: str, *, timeout: int = 40) -> dict[str, object]:
+    """Run a small Python probe inside the backend container and parse its last JSON line."""
+    if not layout.compose_file.exists():
+        return {"ok": False, "error": "compose_file_missing"}
+    command = [*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), "python3", "-c", probe]
+    try:
+        result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "probe_timeout"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    raw_output = result.stdout.strip()
+    if raw_output:
+        try:
+            parsed = json.loads(raw_output.splitlines()[-1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {"ok": False, "error": (result.stderr or raw_output or f"exit {result.returncode}").strip()[-400:]}
+
+
+def _airgapped_isolation_probe(layout: RuntimeLayout) -> dict[str, object]:
+    """Prove, from inside the backend container, that public destinations are unreachable
+    both directly (firewall) and through the egress proxy (allowlist)."""
+    probe = """
+import json, os, socket, urllib.request
+out = {"direct": "unknown", "proxy": "unknown"}
+try:
+    s = socket.create_connection(("1.1.1.1", 443), timeout=4); s.close()
+    out["direct"] = "reachable"
+except Exception as exc:
+    out["direct"] = "blocked: " + exc.__class__.__name__
+proxy = os.environ.get("PACKETSAFARI_EGRESS_PROXY_URL") or "http://egress-ironproxy:10000"
+try:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    with opener.open("https://example.com/", timeout=6) as r:
+        out["proxy"] = "reachable: HTTP %s" % r.status
+except Exception as exc:
+    out["proxy"] = "blocked: " + (getattr(exc, "code", None) and ("HTTP %s" % exc.code) or exc.__class__.__name__)
+out["ok"] = out["direct"].startswith("blocked") and out["proxy"].startswith("blocked")
+print(json.dumps(out))
+""".strip()
+    payload = _backend_python_probe(layout, probe, timeout=30)
+    payload.setdefault("message", "Direct and proxied access to public hosts must both be refused on an air-gapped deployment.")
+    return payload
+
+
+def _ai_endpoint_probe(layout: RuntimeLayout) -> dict[str, object]:
+    """Run the application's own provider connection test (same code as Admin → Test connection)."""
+    probe = """
+import json
+try:
+    from packetsafari.common.admin_ai_settings import test_provider_connection
+    result = test_provider_connection(timeout_seconds=8)
+    models = result.get("models") or []
+    print(json.dumps({"ok": bool(result.get("ok")), "baseUrl": result.get("baseUrl"), "providerType": result.get("providerType"),
+                      "modelCount": len(models), "error": result.get("error")}))
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": str(exc)}))
+""".strip()
+    return _backend_python_probe(layout, probe, timeout=40)
+
+
 def connectivity_policy_check(runtime_env: dict[str, str], *, profile: str) -> dict[str, object]:
     policy = str(runtime_env.get("PACKETSAFARI_CONNECTIVITY_POLICY") or "connected").strip().lower()
     violations: list[dict[str, str]] = []
@@ -6454,6 +6532,16 @@ def doctor_deployment(args) -> dict:
 
     intelligence = _backend_intelligence_probe(layout)
     add_check("intelligence_updates", bool(intelligence.get("ok")), **intelligence)
+
+    policy = str(runtime_env.get("PACKETSAFARI_CONNECTIVITY_POLICY") or "connected").strip().lower()
+    onboarding = _truthy(runtime_env.get("PACKETSAFARI_ONPREM_ONBOARDING_ENABLED"))
+    if profile == "onprem" and policy == "airgapped" and not onboarding:
+        isolation = _airgapped_isolation_probe(layout)
+        add_check("airgapped_isolation", bool(isolation.get("ok")), **isolation)
+    if profile == "onprem" and not onboarding and not _truthy(runtime_env.get("PACKETSAFARI_FEATURE_DISABLE_ALL_AI")):
+        ai_probe = _ai_endpoint_probe(layout)
+        # Reported as a warning: a model server that is down must not block an upgrade.
+        add_check("ai_endpoint", True, **{**ai_probe, "warning": not bool(ai_probe.get("ok"))})
 
     ok = all(bool(check.get("ok")) for check in checks)
     return {

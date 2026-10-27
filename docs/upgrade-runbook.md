@@ -59,6 +59,16 @@ packetsafari-ops install --bundle /media/usb/packetsafari-10.0.1-offline.tar.zst
 packetsafari-ops setup
 packetsafari-ops storage show
 packetsafari-ops backup
+```
+
+Redis: customer on-prem deployments render plain Redis 8 (`noeviction`, no
+modules). The PacketSafari-operated SaaS host still renders redis-stack with its
+modules because its RDB may hold module-typed keys from the retired LangGraph
+checkpointer; once a maintenance pass has swept them (`storage_cleanup`
+reports the count) switch the SaaS default in
+`packetsafari_onprem/compose_defaults.py` and update as usual.
+
+```bash
 packetsafari-ops upgrade
 packetsafari-ops upgrade --manifest ./release-manifest.json
 packetsafari-ops upgrade --bundle /media/usb/packetsafari-10.0.1-offline.tar.zst
