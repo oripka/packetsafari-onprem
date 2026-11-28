@@ -6457,6 +6457,16 @@ def doctor_deployment(args) -> dict:
         warning=not bool(host_requirements.get("ok")),
     )
 
+    if profile == "onprem":
+        # Visible, never blocking: a certificate problem must not stop the upgrade that may be needed to fix it.
+        # `packetsafari-ops tls status` is the command that fails on an unusable certificate.
+        from . import tls as tls_support
+
+        tls_report = tls_support.health(layout)
+        add_check("tls", True, usable=bool(tls_report.get("ok")),
+                  **{key: value for key, value in tls_report.items() if key not in {"ok", "warning"}},
+                  warning=bool(tls_report.get("warning")) or not tls_report.get("ok"))
+
     try:
         validate_manifest_profile(manifest, expected_profile=profile)
         add_check("manifest_profile", True, targetProfile=str(manifest.get("targetProfile") or "legacy"))

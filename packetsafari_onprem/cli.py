@@ -205,6 +205,9 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--manifest", help="Release manifest to use for required env checks. Defaults to the active manifest.")
     doctor.add_argument("--api-base-url")
 
+    from . import tls as tls_commands
+    tls_commands.add_parser(subparsers)
+
     healthcheck = subparsers.add_parser("healthcheck", help="Run guided health and storage hygiene checks.")
     healthcheck.add_argument("--profile", choices=["onprem", "saas"], help="Deployment profile. Defaults to the active installed profile.")
     healthcheck.add_argument("--manifest", help="Release manifest to use for required env checks. Defaults to the active manifest.")
@@ -604,6 +607,9 @@ def main(argv: list[str] | None = None) -> int:
         payload = refresh_component_inventory(args)
         print(json.dumps(payload, indent=2))
         return 0 if payload.get("status") == "observed" else 1
+    if args.command == "tls":
+        from . import tls as tls_commands
+        return tls_commands.run(args)
     if args.command == "doctor":
         print(json.dumps(doctor_deployment(args), indent=2))
         return 0

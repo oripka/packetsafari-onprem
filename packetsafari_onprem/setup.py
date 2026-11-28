@@ -304,8 +304,8 @@ def step_deployment(ctx: SetupContext) -> None:
     if not current_policy:
         env = operations.parse_env_file(ctx.layout.runtime_env_path) if ctx.layout.runtime_env_path.exists() else {}
         current_policy = str(env.get("PACKETSAFARI_CONNECTIVITY_POLICY") or "connected")
-    _say("  The address users type in the browser. Use https:// when a TLS proxy is in front of PacketSafari,")
-    _say("  or http://<host>:3000 for a lab without TLS.")
+    _say("  The address users type in the browser. Without a TLS proxy of your own, keep http://<host>:3000 here")
+    _say("  and turn HTTPS on afterwards with `sudo packetsafari-ops tls enable` (your certificate or Let's Encrypt).")
     url = ask_text(ctx, "public_url", "Public URL", default=str(ctx.values.get("APP_BASE_URL") or "") or "http://" + _default_hostname() + ":3000",
                    required=True, validator=_valid_url).rstrip("/")
     policy = ask_choice(ctx, "connectivity_policy", "How is this server connected?", [
@@ -333,7 +333,8 @@ def step_deployment(ctx: SetupContext) -> None:
         ))
         _ok(f"Corporate proxy set: {proxy_url}")
     if not url.startswith("https://"):
-        _warn("Plain HTTP: passkeys and secure cookies are off. Put a TLS proxy in front for production.")
+        _warn("Plain HTTP: passkeys and secure cookies are off. For production run `sudo packetsafari-ops tls enable` "
+              "after setup (see `packetsafari-ops tls --help`), or put your own TLS proxy in front.")
     _ok(f"Public URL {url} · policy {policy}")
 
 

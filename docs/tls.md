@@ -12,6 +12,36 @@ The script is `frontend/config/start-frontend.sh` in the main repository; the se
 In both TLS modes port 443 serves the application (TLS 1.2 and 1.3, HTTP/2, HSTS), port 80 redirects to HTTPS, and
 port 3000 keeps serving plain HTTP for checks from the host itself.
 
+## Turning it on
+
+One command checks everything first, changes the configuration, restarts the frontend, confirms that the right
+certificate is served, and puts the previous state back if it is not:
+
+```
+# Public server (for example a rented dedicated server): certificate from Let's Encrypt, renewed automatically
+sudo packetsafari-ops tls enable --mode acme --hostname ps.example.org --email ops@example.org --accept-tos
+
+# Internal CA or air-gapped: your own certificate (server certificate first, then the chain) and key
+sudo packetsafari-ops tls enable --mode files --hostname ps.intra.example --cert cert.pem --key key.pem
+
+sudo packetsafari-ops tls status     # what is served, for which name, until when
+sudo packetsafari-ops tls disable    # back to the state before `enable`
+```
+
+- Renewing a `files` certificate is the same `enable` command with the new files.
+- `packetsafari-ops tls status` exits with an error for an expired or wrong-name certificate or when nothing
+  answers on the HTTPS port; use it in monitoring. `packetsafari-ops doctor` shows the same as a `tls` warning (it
+  never blocks an upgrade) and warns 30 days before a `files` certificate expires (14 days for `acme`, where it
+  means the automatic renewal is not working).
+- The command refuses, with the reason and what to do, when: the certificate is not for the host name, the key does
+  not belong to it, it is expired, port 80 or 443 is taken by another program, the host name does not resolve
+  (`acme`), or the installed release is older than the TLS support.
+- The public address changes to `https://<host name>`: all application containers restart once (a short
+  interruption) and users sign in again.
+- Scripts and API clients must trust the issuing CA. For an internal CA, give them its root certificate.
+
+The settings below are what the command writes; set them by hand only if you manage the env file yourself.
+
 ## Settings
 
 Always, for a TLS install:
@@ -63,8 +93,11 @@ and put the authority's root certificate into `<runtime root>/configuration/tls/
 - `files`: HTTPS 200 over HTTP/2, port 80 answers 301 to `https://<host><path>`, HSTS header set, TLS 1.1 refused.
 - `acme`: full issuance against Let's Encrypt's test server (Pebble) with a private root: challenge answered on
   port 80, certificate for the configured name served on 443, account and certificate kept in the state directory.
-- Not checked: a real Let's Encrypt issuance on a public host, renewal over time, and the setup wizard
-  (it does not ask for these settings yet; set them in the runtime env file).
+- `packetsafari-ops tls` against a simulated install: refusals (wrong name, wrong key, missing terms acceptance)
+  leave the env untouched; enable; status; renewal; rollback when the frontend does not serve the new certificate;
+  expiry warning; disable restores the earlier values.
+- Not checked: a real Let's Encrypt issuance on a public host, renewal over time, and the command on a real
+  installed runtime root (compose restart path).
 
 ## Limits
 
