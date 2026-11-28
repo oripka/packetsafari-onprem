@@ -179,6 +179,11 @@ services:
   backend:
     image: "{{ backend_image }}"
     container_name: packetsafari-backend
+    # supervisord starts as root: nginx binds port 80, opens its logs and switches to www-data;
+    # uWSGI switches to backendu. Nothing else is needed.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, NET_BIND_SERVICE, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
     restart: always
     logging: *packetsafari-journald-logging
     env_file:
@@ -259,6 +264,9 @@ services:
   worker:
     image: "{{ worker_image }}"
     container_name: packetsafari-worker
+    # Runs as backendu and needs no capability.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: always
     logging: *packetsafari-journald-logging
     env_file:
