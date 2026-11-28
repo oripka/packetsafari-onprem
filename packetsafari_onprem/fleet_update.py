@@ -145,6 +145,9 @@ def configuration(stack, directory):
                                    PACKETSAFARI_AGENT_GATEWAY_HOST=name('agent-stream-gateway', slot),
                                    PACKETSAFARI_WORKER_BACKEND_STARTUP_URL=f'http://{name("backend", slot)}/api/v2/system/live')
                 environment['AI_AGENT_STREAM_GATEWAY_INTERNAL_URL'] = f'http://{name("agent-stream-gateway", slot)}:8091'
+            if logical == 'backend':
+                # The backend has no packet engine; its engine requests go to the gateway of its own generation.
+                environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name("packet-gateway", slot)}:8092'
             # Each runner owns a different Unix socket and private workspace tree.
             # The old generation retains both until all of its jobs have finished.
             for mount in service.get('volumes', []):

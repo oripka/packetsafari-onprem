@@ -212,6 +212,8 @@ services:
       PACKETSAFARI_RUNTIME_CACHE_REDIS_DB: "0"
       PACKETSAFARI_RUNTIME_CHECKPOINT_REDIS_DB: "0"
       AI_AGENT_STREAM_GATEWAY_INTERNAL_URL: "${AI_AGENT_STREAM_GATEWAY_INTERNAL_URL:-http://agent-stream-gateway:8091}"
+      # The backend image has no packet engine: its engine requests run on the gateway.
+      PACKETSAFARI_ENGINE_REMOTE_URL: "http://packet-gateway:8092"
       AI_AGENT_STREAM_TICKET_SECRET: "${AI_AGENT_STREAM_TICKET_SECRET:?required}"
       AI_AGENT_STREAM_TICKET_TTL_SECONDS: "${AI_AGENT_STREAM_TICKET_TTL_SECONDS:-30}"
       APP_BASE_URL: "${APP_BASE_URL:-}"
