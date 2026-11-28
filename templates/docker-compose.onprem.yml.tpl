@@ -466,7 +466,7 @@ services:
       - 172.20.0.3
 
   packet-gateway:
-    image: "{{ worker_image }}"
+    image: "{{ packet_gateway_image }}"
     container_name: packetsafari-packet-gateway
     user: backendu
     init: true

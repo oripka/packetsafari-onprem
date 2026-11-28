@@ -85,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
         "backend_image": backend_image,
         "agent_stream_gateway_image": image_ref(images, "agent-stream-gateway", backend_image),
         "worker_image": image_ref(images, "worker", backend_image),
+        # Releases before the slim gateway image ship no "packet-gateway" entry; the gateway then runs from the worker image.
+        "packet_gateway_image": image_ref(images, "packet-gateway", image_ref(images, "worker", backend_image)),
         "agent_cli_runner_image": agent_cli_image,
         "agent_cli_runner_dependency": (
             "      agent-cli-runner:\n        condition: service_healthy" if agent_cli_image else ""

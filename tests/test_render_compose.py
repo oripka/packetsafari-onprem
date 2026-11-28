@@ -297,3 +297,13 @@ def test_onprem_packet_gateway_runs_from_worker_image_with_storage(tmp_path):
     assert "packetsafari-storage:/storage" in backend
     assert "packetsafari-storage:/storage" in worker
     assert "packetsafari-storage:/storage" in gateway
+
+    # A release that ships its own gateway image runs the gateway from it.
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["images"]["packet-gateway"] = "repo/packet-gateway:1"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert render_compose.main(
+        ["--manifest", str(manifest_path), "--template", str(template_path), "--output", str(output_path)]
+    ) == 0
+    gateway = output_path.read_text(encoding="utf-8").split("\n  packet-gateway:", 1)[1].split("\n  audit-forwarder:", 1)[0]
+    assert 'image: "repo/packet-gateway:1"' in gateway
