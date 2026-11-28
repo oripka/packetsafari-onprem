@@ -5251,7 +5251,7 @@ def _manifest_service_image_refs(manifest: dict) -> dict[str, str]:
         "egress-dns": image_ref(
             images,
             "egress-dns",
-            "coredns/coredns:1.11.3@sha256:9caabbf6238b189a65d0d6e6ac138de60d6a1c419e5a341fbbb7c78382559c6e",
+            "coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
         ),
     }
 
