@@ -77,8 +77,17 @@ services:
     environment:
       NUXT_PUBLIC_API_BASE: "${NUXT_PUBLIC_API_BASE:-/api/v2/}"
       NUXT_PUBLIC_SHARKD_WS_URL: "${NUXT_PUBLIC_SHARKD_WS_URL:-}"
+    # TLS in this container (PACKETSAFARI_TLS_MODE=files|acme in the runtime env, docs/tls.md): set
+    # PACKETSAFARI_TLS_HTTP_PUBLISH=80 and PACKETSAFARI_TLS_HTTPS_PUBLISH=443 to publish it, and
+    # PACKETSAFARI_FRONTEND_PUBLISH=127.0.0.1:3000 to keep the plain port for the host only. The defaults
+    # change nothing for an install without TLS: 3000 stays public, 80/443 sit unused on localhost ports.
     ports:
-      - "3000:3000"
+      - "${PACKETSAFARI_FRONTEND_PUBLISH:-3000}:3000"
+      - "${PACKETSAFARI_TLS_HTTP_PUBLISH:-127.0.0.1:3080}:80"
+      - "${PACKETSAFARI_TLS_HTTPS_PUBLISH:-127.0.0.1:3443}:443"
+    volumes:
+      - "{{ host_runtime_root }}/configuration/tls:/etc/packetsafari/tls:ro"
+      - "{{ host_runtime_root }}/state/acme:/var/lib/packetsafari-acme"
     depends_on:
       backend:
         condition: service_started
@@ -218,8 +227,10 @@ services:
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
+    # Only the host's own tools use this port where a frontend container serves the browser
+    # (PACKETSAFARI_BACKEND_PUBLISH=127.0.0.1:8080 there). Static SaaS keeps it open for its CDN origin.
     ports:
-      - "8080:80"
+      - "${PACKETSAFARI_BACKEND_PUBLISH:-8080}:80"
     healthcheck:
       test:
         [
