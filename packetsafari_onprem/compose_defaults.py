@@ -119,6 +119,20 @@ def engine_service_in(services) -> str:
     return ENGINE_SERVICE
 
 
+PYTHON_FRONT = {"mode": "python", "service": "backend", "worker": "worker", "init": "init", "port": 80,
+                "healthPath": "/api/v2/health", "greenIp": "172.20.0.27", "drainMarker": True}
+GO_FRONT = {"mode": "go", "service": "api", "worker": "go-worker", "init": "api-init", "port": 8080,
+            "healthPath": "/healthz", "greenIp": "172.20.0.63", "drainMarker": False}
+GO_SERVICES = ("api", "api-init", "go-worker", "agent-harness-runner")
+
+
+def front(services) -> dict:
+    """The service the deployment proxy serves: the Go api when the base has one, else the Python backend."""
+    if isinstance(services, dict) and isinstance(services.get("services"), dict):
+        services = services["services"]
+    return dict(GO_FRONT if "api" in services else PYTHON_FRONT)
+
+
 def redis_command(profile: str, *, maxmemory_env: str = "") -> str:
     if profile == "saas":
         command = REDIS_STACK_COMMAND

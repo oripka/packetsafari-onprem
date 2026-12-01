@@ -7,8 +7,8 @@ import time
 import uuid
 
 from . import deployment_proxy as proxy, workload_drain
-from .compose_defaults import LEGACY_ENGINE_SERVICE, engine_service_in
-from .fleet_update import COHORT, cohort, name, ready
+from .compose_defaults import LEGACY_ENGINE_SERVICE, engine_service_in, front
+from .fleet_update import COHORT, GO_COHORT, begin_worker, cohort, name, ready
 from .rolling_update import read, save
 
 
@@ -34,7 +34,8 @@ def restore_before_changes(runtime, journal, timeout):
     save(runtime.journal_file, journal)
     stack = journal['oldStack']
     active = stack['active']
-    worker = runtime.container(name('worker', active))
+    serving = front(stack['fleetBases'][active])
+    worker = runtime.container(name(serving['worker'], active))
     policy = journal['oldWorker'].get('restartPolicy', {'Name': 'always'})
     restart = policy.get('Name') or 'no'
     if restart == 'on-failure' and policy.get('MaximumRetryCount'):
@@ -45,7 +46,8 @@ def restore_before_changes(runtime, journal, timeout):
     base = stack['fleetBases'][active]['services']
     ready(runtime, [name(service, active) for service in cohort(base) if service in base], timeout)
     proxy.switch(runtime.directory / 'proxy', stack['proxyName'],
-                 runtime.container(active), gateway=runtime.container(name(engine_service_in(base), active)),
+                 runtime.container(name(serving['service'], active)), port=serving['port'],
+                 health_path=serving['healthPath'], gateway=runtime.container(name(engine_service_in(base), active)),
                  drain_timeout=0)
     journal['phase'] = 'aborted-before-changes'
     save(runtime.journal_file, journal)
@@ -64,9 +66,10 @@ def deploy(runtime, *, prepare, start, verify=lambda: None, commit=lambda: None,
         if 'fleetBases' not in stack:
             raise RuntimeError('Legacy activation requires the documented one-time bootstrap')
         inactive = 'backend-green' if stack['active'] == 'backend' else 'backend'
-        if runtime.dc('ps', '-q', name('worker', inactive)):
+        serving = front(stack['fleetBases'][stack['active']])
+        if runtime.dc('ps', '-q', name(serving['worker'], inactive)):
             raise RuntimeError('Inactive workers still exist; finish their deployment first')
-        worker = workload_drain.begin_worker(runtime.container(name('worker', stack['active'])))
+        worker = begin_worker(runtime.container(name(serving['worker'], stack['active'])), serving['drainMarker'])
         journal = {'mode': 'maintenance', 'id': uuid.uuid4().hex, 'phase': 'quiescing',
                    'oldStack': stack, 'oldWorker': worker, 'targetBase': target,
                    'proxyImage': proxy_image or stack['proxyImage'],
@@ -106,7 +109,8 @@ def deploy(runtime, *, prepare, start, verify=lambda: None, commit=lambda: None,
             return {'status': 'draining', 'scope': 'maintenance', 'message': 'Ingress paused; jobs and dependencies retained. Repeat update.'}
         # Inactive services are included explicitly so no old code can survive a migration.
         configured = read(runtime.compose_file)['services']
-        services = [name(service, slot) for slot in ('backend', 'backend-green') for service in (*COHORT, LEGACY_ENGINE_SERVICE)
+        members = dict.fromkeys((*COHORT, *GO_COHORT, LEGACY_ENGINE_SERVICE))
+        services = [name(service, slot) for slot in ('backend', 'backend-green') for service in members
                     if name(service, slot) in configured]
         runtime.dc('stop', *services)
         # A release that renames the engine service (packet-gateway -> packet-engine) leaves the old
@@ -123,7 +127,7 @@ def deploy(runtime, *, prepare, start, verify=lambda: None, commit=lambda: None,
         base = prepare(journal['targetBase'])
         staged = copy.deepcopy(stack)
         staged.update(active='backend', proxyImage=journal['proxyImage'],
-                      images=dict.fromkeys(('backend', 'backend-green'), base['services']['backend']['image']),
+                      images=dict.fromkeys(('backend', 'backend-green'), base['services'][front(base)['service']]['image']),
                       fleetBases={'backend': base, 'backend-green': copy.deepcopy(base)})
         journal.update(targetBase=base, staged=staged)
         phase(runtime, journal, 'starting')
@@ -133,14 +137,17 @@ def deploy(runtime, *, prepare, start, verify=lambda: None, commit=lambda: None,
         save(runtime.stack_file, journal['staged'])
         runtime.render(journal['staged'])
         start()
-        proxy.docker('update', '--restart=' + journal['targetBase']['services']['worker'].get('restart', 'always'),
-                     runtime.container('worker'))
+        worker_service = front(journal['targetBase'])['worker']
+        proxy.docker('update', '--restart=' + journal['targetBase']['services'][worker_service].get('restart', 'always'),
+                     runtime.container(worker_service))
         phase(runtime, journal, 'opening')
     if journal['phase'] == 'opening':
         print('Maintenance: checking readiness before reopening ingress', file=sys.stderr, flush=True)
         target_services = journal['targetBase']['services']
+        serving = front(target_services)
         ready(runtime, [service for service in cohort(target_services) if service in target_services], timeout)
-        proxy.switch(runtime.directory / 'proxy', stack['proxyName'], runtime.container('backend'),
+        proxy.switch(runtime.directory / 'proxy', stack['proxyName'], runtime.container(serving['service']),
+                     port=serving['port'], health_path=serving['healthPath'],
                      gateway=runtime.container(engine_service_in(target_services)), drain_timeout=0)
         journal.setdefault('timing', {})['ingressReopenedAt'] = time.time()
         save(runtime.journal_file, journal)

@@ -6803,7 +6803,8 @@ def verify_deployment(args) -> dict:
         active = stack['active']
         base_services = stack['fleetBases'][active]['services']
         names = {service: fleet_update.name(base_services[service].get('container_name', service), active)
-                 for service in ('backend', 'worker', fleet_update.engine_service_in(base_services))}
+                 for service in (fleet_update.front(base_services)['service'], fleet_update.front(base_services)['worker'],
+                                 fleet_update.engine_service_in(base_services))}
         names['deployment-proxy'] = stack['proxyName']
         for service, container in names.items():
             expected_image = (_manifest_service_image_refs(manifest).get(service)

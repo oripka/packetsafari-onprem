@@ -44,7 +44,7 @@ def active_service(layout, service='backend'):
     if not enabled(layout):
         return service
     stack = read(layout.state_dir / 'rolling' / 'stack.json')
-    if service == 'backend':
+    if service == 'backend' and 'fleetBases' not in stack:
         return stack['active']
     from .compose_defaults import ENGINE_SERVICES, engine_service_in
     from .fleet_update import cohort, name
@@ -91,24 +91,33 @@ def governed_network(service):
 
 
 def compose_config(base, stack, directory):
+    from .compose_defaults import front
     config = copy.deepcopy(base)
     services = config['services']
-    blue = services['backend']
+    serving = front(services)
+    api = serving['service']
+    blue = services[api]
     network = governed_network(blue)
     config.setdefault('networks', {}).setdefault('edge', {
         'driver': 'bridge', 'driver_opts': {'com.docker.network.bridge.enable_ip_masquerade': 'false'}})
     green = copy.deepcopy(blue)
-    green['container_name'] = blue.get('container_name', 'packetsafari-backend') + '-green'
-    green['networks'][network] = {'ipv4_address': '172.20.0.27'}
-    for name, service in [('backend', blue), ('backend-green', green)]:
-        service['image'] = stack['images'][name]
+    green['container_name'] = blue.get('container_name', 'packetsafari-' + api) + '-green'
+    green['networks'][network] = {'ipv4_address': serving['greenIp']}
+    for slot, name, service in [('backend', api, blue), ('backend-green', api + '-green', green)]:
+        service['image'] = stack['images'][slot]
         service.pop('build', None)
         service['ports'] = []
         service['networks'].pop('edge', None)
-        service['profiles'] = [] if stack['active'] == name else ['rolling-inactive']
-        service.setdefault('environment', {}).update({'POSTGRES_AUTO_RUN_MIGRATIONS': 'false',
-                                                     'PACKETSAFARI_INITIALIZE_DATABASE_ENABLED': 'false'})
+        service['profiles'] = [] if stack['active'] == slot else ['rolling-inactive']
+        if serving['mode'] == 'python':
+            service.setdefault('environment', {}).update({'POSTGRES_AUTO_RUN_MIGRATIONS': 'false',
+                                                         'PACKETSAFARI_INITIALIZE_DATABASE_ENABLED': 'false'})
         services[name] = service
+    if serving['mode'] == 'go':
+        from .compose_defaults import engine_service_in
+        engine = services.get(engine_service_in(services))
+        if engine is not None:
+            engine.setdefault('environment', {})['PACKETSAFARI_CAPTURE_ACCESS_URL'] = f'http://{api}:{serving["port"]}'
     services['deployment-proxy'] = {
         'image': stack['proxyImage'], 'container_name': stack['proxyName'],
         'restart': 'unless-stopped',
@@ -186,13 +195,22 @@ print(h.hexdigest())
 """
         return proxy.docker('exec', container, 'python3', '-c', script).stdout.strip()
 
+    def go_schema(self, container):
+        """Database version and pending migrations as the Go api in this container sees them."""
+        output = proxy.docker('exec', container, '/packetsafari-api', 'migrate', 'status', timeout=60).stdout
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        if not lines or not lines[0].startswith('version '):
+            raise RuntimeError('Go schema status has no version line')
+        return '\n'.join([lines[0], *sorted(line for line in lines[1:] if line.startswith(('pending ', 'repair pending')))])
+
     def deploy(self, image, *, verify=lambda: None, commit=lambda receipt: None, timeout=120, context=None):
         """Caller holds deployment lock and verifies signed release/backup policy first."""
         stack = read(self.stack_file)
         if 'fleetBases' in stack:
             from .fleet_update import deploy
+            from .compose_defaults import front
             target = copy.deepcopy(stack['fleetBases'][stack['active']])
-            target['services']['backend']['image'] = image
+            target['services'][front(target)['service']]['image'] = image
             return deploy(self, target, verify=verify, commit=commit, timeout=timeout)
         raise RuntimeError('Legacy API-only mode is recovery-only; use dev rebuild or a maintenance upgrade to migrate')
 
@@ -277,13 +295,15 @@ def manage_host(args):
         if not re.fullmatch(r'.+@sha256:[a-f0-9]{64}', proxy_image):
             raise ValueError('Installed signed release must include a digest-pinned deployment-proxy image')
         base = activation_base(ops._compose_base_command(layout))
-        if not (base.get('networks') or {}).get(governed_network(base['services']['backend']), {}).get('internal'):
+        from .compose_defaults import front
+        serving = front(base)
+        if not (base.get('networks') or {}).get(governed_network(base['services'][serving['service']]), {}).get('internal'):
             raise ValueError('Install the network-isolated release (internal app network) before activation')
         if manifest.get('runtimeContract'):
             if 'frontend' in base['services']:
                 raise ValueError('Container-fronted deployments do not yet have a qualified generation drain contract')
-            from .workload_drain import begin_worker
-            begin_worker(runtime.container('worker'))
+            from .fleet_update import begin_worker as begin_front_worker
+            begin_front_worker(runtime.container(serving['worker']), serving['drainMarker'])
         result = bootstrap(runtime, base, proxy_name='packetsafari-deployment-proxy', proxy_image=proxy_image, ingress=ingress)
         stack = read(runtime.stack_file)
         if manifest.get('runtimeContract'):
@@ -302,8 +322,10 @@ def proxy_port(number, host_ip=None):
 
 
 def bootstrap_stack(base, *, proxy_name, proxy_image, host_ip=None):
-    backend = base['services']['backend']
-    ports = [dict(port, target=8080) for port in backend.get('ports', []) if int(port['target']) == 80]
+    from .compose_defaults import front
+    serving = front(base)
+    backend = base['services'][serving['service']]
+    ports = [dict(port, target=8080) for port in backend.get('ports', []) if int(port['target']) == serving['port']]
     if not ports:
         ports = [proxy_port(8080, host_ip)]
     image = backend['image']
@@ -378,7 +400,8 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if runtime.stack_file.exists():
         raise ValueError('Rolling runtime already enabled')
-    from .compose_defaults import engine_service_in
+    from .compose_defaults import engine_service_in, front
+    serving = front(base)
     stack = bootstrap_stack(base, proxy_name=proxy_name, proxy_image=proxy_image, host_ip=host_ip)
     gateway_ports = stack.get('gatewayPorts')
     engine = engine_service_in(base['services'])
@@ -397,7 +420,7 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
         started = True
         if gateway_ports:
             runtime.dc('up', '-d', '--no-deps', engine)
-        runtime.dc('up', '-d', '--no-deps', 'backend', 'deployment-proxy')
+        runtime.dc('up', '-d', '--no-deps', serving['service'], 'deployment-proxy')
         # The proxy master may still be starting after Compose returns.
         deadline = time.monotonic() + 15
         while True:
@@ -408,7 +431,8 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(.2)
-        receipt = proxy.switch(directory / 'proxy', proxy_name, runtime.container('backend'),
+        receipt = proxy.switch(directory / 'proxy', proxy_name, runtime.container(serving['service']),
+                               port=serving['port'], health_path=serving['healthPath'],
                                **({'gateway': runtime.container(engine)} if gateway_ports else {}))
         if 'frontend' in base['services']:
             runtime.dc('up', '-d', '--no-deps', 'frontend')
@@ -417,7 +441,7 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
         proxy.atomic_write(runtime.compose_file, before)
         if started:
             proxy.docker('stop', proxy_name, check=False)
-            runtime.dc('up', '-d', '--no-deps', 'backend')
+            runtime.dc('up', '-d', '--no-deps', serving['service'])
             if gateway_ports:
                 runtime.dc('up', '-d', '--no-deps', engine)
         runtime.stack_file.unlink()

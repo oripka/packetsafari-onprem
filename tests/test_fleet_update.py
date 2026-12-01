@@ -199,3 +199,100 @@ def test_readiness_uses_configurable_default_timeout(monkeypatch):
     monkeypatch.setattr(fleet, 'READY_TIMEOUT', 0)
     with pytest.raises(RuntimeError, match='readiness timed out'):
         fleet.ready(runtime, ['packet-engine-green'])
+
+
+def go_base():
+    services = {}
+    for name in fleet.GO_COHORT:
+        services[name] = {'image': 'repo/' + name + '@sha256:' + 'a' * 64, 'container_name': name,
+                          'environment': {}, 'volumes': [], 'ports': [],
+                          'networks': {'app': {'ipv4_address': '172.20.0.60'}}}
+    for name in ('go-worker', 'agent-harness-runner'):
+        services[name]['volumes'] = [{'type': 'volume', 'source': 'harness', 'target': '/run/packetsafari-harness'}]
+    services['agent-harness-runner']['networks'] = {'egress': {}}
+    services['api-init'] = {'image': 'repo/api@sha256:' + 'a' * 64, 'restart': 'no'}
+    services['postgres'] = {'image': 'postgres@sha256:' + 'a' * 64}
+    return {'services': services, 'volumes': {'harness': {'name': 'harness'}}, 'networks': {'app': {}, 'egress': {}}}
+
+
+def test_go_generations_route_engine_to_api_and_isolate_harness_socket():
+    original = go_base()
+    stack = {'active': 'backend', 'images': {'backend': 'blue', 'backend-green': 'green'},
+             'proxyImage': 'proxy', 'proxyName': 'proxy', 'ports': [{'target': 8080, 'published': '8080'}],
+             'gatewayPorts': [{'target': 4448, 'published': '4448'}],
+             'fleetBases': {'backend': original, 'backend-green': copy.deepcopy(original)}}
+    config = fleet.configuration(stack, Path('/runtime'))
+    services = config['services']
+    assert 'backend' not in services and 'backend-green' not in services
+    assert services['api-green']['networks']['app']['ipv4_address'] == '172.20.0.63'
+    assert services['go-worker-green']['networks']['app']['ipv4_address'] == '172.20.0.64'
+    assert services['packet-engine']['environment']['PACKETSAFARI_CAPTURE_ACCESS_URL'] == 'http://api:8080'
+    assert services['packet-engine-green']['environment']['PACKETSAFARI_CAPTURE_ACCESS_URL'] == 'http://api-green:8080'
+    assert services['api-green']['environment']['PACKETSAFARI_ENGINE_REMOTE_URL'] == 'http://packet-engine-green:8092'
+    assert services['agent-harness-runner-green']['volumes'][0]['source'] == 'harness-green'
+    assert services['go-worker-green']['volumes'][0]['source'] == 'harness-green'
+    assert services['go-worker']['volumes'][0]['source'] == 'harness'
+    assert services['api-green']['profiles'] == ['rolling-inactive'] and services['api']['profiles'] == []
+    assert 'POSTGRES_AUTO_RUN_MIGRATIONS' not in services['api']['environment']
+    assert fleet.cohort(original['services']) == fleet.GO_COHORT
+
+
+def test_front_change_between_python_and_go_requires_maintenance():
+    with pytest.raises(ValueError, match='front service changes'):
+        fleet.validate_shared(base(), go_base())
+    old, new = go_base(), go_base()
+    new['services']['api-init']['image'] = 'changed'
+    new['services']['api']['image'] = 'changed'
+    fleet.validate_shared(old, new)
+
+
+@pytest.mark.parametrize('http_status', [200, 503])
+def test_go_candidate_readiness_uses_api_health_and_docker_health_for_worker(monkeypatch, http_status):
+    runtime = SimpleNamespace(compose_file='compose', stack_file='stack', container=lambda _: 'container')
+    monkeypatch.setattr(fleet, 'read', lambda path: {'proxyName': 'proxy'} if path == 'stack' else
+                        {'services': {'api': {}, 'api-green': {'image': 'image'}, 'go-worker-green': {'image': 'image'}}})
+    monkeypatch.setattr(fleet.proxy, 'inspect', lambda _: {'Id': 'image', 'Image': 'image', 'State': {'Running': True}})
+    ports, urls = [], []
+    monkeypatch.setattr(fleet.proxy, 'address', lambda proxy, info, port: ports.append(port) or '172.20.0.63:8080')
+    monkeypatch.setattr(fleet.proxy, 'docker', lambda *a, **kw: urls.append(a[-1]) or
+                        SimpleNamespace(returncode=0, stderr=f'HTTP/1.1 {http_status} result'))
+    monkeypatch.setattr(drain, 'worker_ready', lambda _: pytest.fail('Go worker has no Celery probe'))
+    if http_status == 200:
+        fleet.ready(runtime, ['api-green', 'go-worker-green'], timeout=0)
+    else:
+        with pytest.raises(RuntimeError, match='readiness timed out: api-green'):
+            fleet.ready(runtime, ['api-green', 'go-worker-green'], timeout=0)
+    assert ports[0] == 8080 and urls[0] == 'http://172.20.0.63:8080/healthz'
+
+
+def test_go_worker_drain_contract_needs_no_marker_file(monkeypatch):
+    monkeypatch.setattr(drain.proxy, 'inspect', lambda _: worker())
+    monkeypatch.setattr(drain.proxy, 'docker', lambda *a, **kw: pytest.fail('FROM scratch image has no cat'))
+    receipt = fleet.begin_worker('go-worker', False)
+    assert receipt['status'] == 'prepared' and receipt['drainMarker'] is False
+    monkeypatch.setattr(drain.proxy, 'inspect', lambda _: worker(started='two'))
+    assert drain.rearm_worker({**receipt, 'startedAt': 'one'}, 'go-worker')['startedAt'] == 'two'
+
+
+@pytest.mark.parametrize('retiring_slot,service', [('backend', 'go-worker'), ('backend-green', 'go-worker-green')])
+def test_go_drain_resume_targets_go_worker(tmp_path, monkeypatch, retiring_slot, service):
+    from packetsafari_onprem.rolling_update import Runtime, save
+    runtime = Runtime(tmp_path, tmp_path / 'compose.json', [])
+    (tmp_path / 'proxy').mkdir()
+    save(tmp_path / 'proxy/state.json', {'retiringWorkers': []})
+    target = go_base()
+    receipt = {'containerId': 'retiring-id', 'status': 'prepared', 'drainMarker': False}
+    save(runtime.journal_file, {
+        'mode': 'fleet', 'phase': 'draining', 'targetBase': target,
+        'candidate': 'backend-green' if retiring_slot == 'backend' else 'backend',
+        'retiringSlot': retiring_slot, 'oldWorker': receipt, 'oldContainers': {'go-worker': 'retiring-id'},
+        'staged': {'proxyName': 'proxy', 'fleetBases': {retiring_slot: target}},
+    })
+    calls = []
+    monkeypatch.setattr(runtime, 'dc', lambda *args: calls.append(args) or 'retiring-id')
+    monkeypatch.setattr(drain, 'rearm_worker', lambda old, container: None)
+    monkeypatch.setattr(drain, 'request_worker', lambda old, save: {**old, 'status': 'requested'})
+    monkeypatch.setattr(drain, 'wait_worker', lambda old, timeout: {**old, 'status': 'draining'})
+    monkeypatch.setattr(fleet.proxy, 'workers', lambda _: set())
+    assert fleet._deploy(runtime, target, timeout=0)['status'] == 'draining'
+    assert calls == [('ps', '-q', service)]

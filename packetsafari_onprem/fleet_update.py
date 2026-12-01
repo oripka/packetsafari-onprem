@@ -12,22 +12,30 @@ import shutil
 
 from . import deployment_proxy as proxy
 from . import workload_drain
-from .compose_defaults import ENGINE_SERVICE, LEGACY_ENGINE_SERVICE, engine_release, engine_service_in
+from .compose_defaults import ENGINE_SERVICE, GO_SERVICES, LEGACY_ENGINE_SERVICE, engine_release, engine_service_in, front
 from .schema_upgrade import plan as schema_plan
 from .rolling_update import read, save, compose_config
 
 COHORT = ('backend', 'worker', 'agent-stream-gateway', 'agent-cli-runner', ENGINE_SERVICE)
+GO_COHORT = ('api', 'go-worker', 'agent-harness-runner', 'agent-cli-runner', ENGINE_SERVICE)
 # The engine service of a base from before the rename keeps its old name and the same green address.
+# Go generation: api .60 -> .63, go-worker .61 -> .64; .65 is reserved for agent-harness-runner, which has no appnet address today.
 GREEN_IP = {'backend': '172.20.0.27', 'worker': '172.20.0.28',
-            'agent-stream-gateway': '172.20.0.29', ENGINE_SERVICE: '172.20.0.31', LEGACY_ENGINE_SERVICE: '172.20.0.31'}
+            'agent-stream-gateway': '172.20.0.29', ENGINE_SERVICE: '172.20.0.31', LEGACY_ENGINE_SERVICE: '172.20.0.31',
+            'api': '172.20.0.63', 'go-worker': '172.20.0.64', 'agent-harness-runner': '172.20.0.65'}
 RENAME_NEEDS_MAINTENANCE = ('The engine service is renamed from packet-gateway to packet-engine (or back); its settings '
                             'and the worker change with it, so this update needs maintenance (--maintenance)')
 
 
 def cohort(services):
-    """COHORT with the engine service under the name this base, journal or manifest uses."""
+    """The cohort of the base's front (Python or Go) with the engine service under the name the base uses."""
     engine = engine_service_in(services)
-    return tuple(engine if service == ENGINE_SERVICE else service for service in COHORT)
+    members = GO_COHORT if front(services)['mode'] == 'go' else COHORT
+    return tuple(engine if service == ENGINE_SERVICE else service for service in members)
+
+
+def begin_worker(container, marker=True):
+    return workload_drain.begin_worker(container) if marker else workload_drain.begin_worker(container, False)
 
 
 def pin_release(runtime, manifest_path):
@@ -79,6 +87,8 @@ def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proo
     if not recorded or fingerprints([Path(path) for path in recorded]) != recorded:
         raise ValueError('Frozen runtime configuration changed; explicit maintenance reconciliation required')
     target = copy.deepcopy(stack['fleetBases'][stack['active']])
+    if front(target)['mode'] != 'python':
+        raise ValueError('Signed releases do not yet carry the Go service set; use maintenance')
     for service, image in images.items():
         if service not in target['services']:
             # The serving base still uses the other engine service name.
@@ -142,6 +152,7 @@ def configuration(stack, directory):
         green = slot == 'backend-green'
         names = cohort(base['services'])
         engine = engine_service_in(base['services'])
+        serving = front(base)
         for logical in names:
             if logical not in base['services']:
                 continue
@@ -176,13 +187,15 @@ def configuration(stack, directory):
                 # Neither has a packet engine (the worker only from the rename on): their engine
                 # requests go to the engine service of their own generation.
                 environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name(engine, slot)}:8092'
+            if logical in ('api', 'go-worker'):
+                environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name(engine, slot)}:8092'
             if logical == ENGINE_SERVICE:
-                # The standalone engine service checks capture access with the backend of its generation.
-                environment['PACKETSAFARI_CAPTURE_ACCESS_URL'] = f'http://{name("backend", slot)}:80'
+                # The standalone engine service checks capture access with the front of its generation.
+                environment['PACKETSAFARI_CAPTURE_ACCESS_URL'] = f'http://{name(serving["service"], slot)}:{serving["port"]}'
             # Each runner owns a different Unix socket and private workspace tree.
             # The old generation retains both until all of its jobs have finished.
             for mount in service.get('volumes', []):
-                if green and mount.get('type') == 'volume' and mount.get('target') in ('/run/packetsafari-cli', '/workspaces'):
+                if green and mount.get('type') == 'volume' and mount.get('target') in ('/run/packetsafari-cli', '/run/packetsafari-harness', '/workspaces'):
                     original = mount['source']
                     replacement = original + '-green'
                     volume = copy.deepcopy(config['volumes'][original])
@@ -198,8 +211,11 @@ def validate_shared(old, new):
     """No silent maintenance fallback for dependencies without an overlap contract."""
     if engine_service_in(old['services']) != engine_service_in(new['services']):
         raise ValueError(RENAME_NEEDS_MAINTENANCE)
+    if front(old)['mode'] != front(new)['mode']:
+        raise ValueError('The front service changes between the Python backend and the Go api; explicit maintenance required')
+    members = cohort(new['services'])
     for service in set(old['services']) | set(new['services']):
-        if service in COHORT or service in (LEGACY_ENGINE_SERVICE, 'init', 'storage-init'):
+        if service in members or service in (LEGACY_ENGINE_SERVICE, 'init', 'api-init', 'storage-init'):
             continue
         if old['services'].get(service) != new['services'].get(service):
             raise ValueError(f'{service} changed and has no qualified overlap/drain contract; explicit maintenance required')
@@ -218,6 +234,9 @@ def ready(runtime, services, timeout=None):
     configured = read(runtime.compose_file)['services']
     expected = {service: proxy.inspect(configured[service]['image'])['Id'] for service in services}
     controller = read(runtime.stack_file)['proxyName']
+    serving = front(configured)
+    fronts = (serving['service'], name(serving['service'], 'backend-green'))
+    python_workers = ('worker', 'worker-green') if serving['mode'] == 'python' else ()
     deadline = time.monotonic() + timeout
     next_progress = time.monotonic() + 15
     while True:
@@ -232,13 +251,13 @@ def ready(runtime, services, timeout=None):
                 raise RuntimeError(f'{service} failed during generation preparation')
             if state.get('Health', {}).get('Status', 'healthy') != 'healthy':
                 pending.append(service)
-            if service in ('backend', 'backend-green'):
-                endpoint = proxy.address(proxy.inspect(controller), info, 80)
+            if service in fronts:
+                endpoint = proxy.address(proxy.inspect(controller), info, serving['port'])
                 response = proxy.docker('exec', controller, 'wget', '-S', '-O', '/dev/null', '-T', '2',
-                                        f'http://{endpoint}/api/v2/health', check=False)
+                                        f'http://{endpoint}{serving["healthPath"]}', check=False)
                 if response.returncode or re.findall(r'HTTP/\S+\s+(\d{3})', response.stderr) != ['200']:
                     pending.append(service)
-            if service in ('worker', 'worker-green') and not workload_drain.worker_ready(container):
+            if service in python_workers and not workload_drain.worker_ready(container):
                 pending.append(service)
         if not pending:
             return
@@ -265,6 +284,8 @@ def validate_migration_mounts(service):
 def run_online_migration(runtime, journal):
     from . import operations as ops
     schema = journal['schemaPlan']
+    if front(journal['targetBase'])['mode'] != 'python':
+        raise ValueError('Go schema migrations run in maintenance (api-init), not online')
     validate_migration_mounts(journal['targetBase']['services']['backend'])
     container = migration_container(journal)
     if proxy.docker('inspect', container, check=False).returncode == 0:
@@ -285,11 +306,12 @@ def recover_preparing(runtime):
         raise RuntimeError('Migration container still exists; do not abort a possibly active migration')
     slot = journal['candidate']
     configured = read(runtime.compose_file)['services']
-    worker = name('worker', slot)
+    worker_service = front(journal['targetBase'])['worker']
+    worker = name(worker_service, slot)
     if worker in configured and runtime.dc('ps', '-q', worker):
         raise RuntimeError('Candidate worker is running unexpectedly; retain its dependencies')
     unused = [name(service, slot) for service in cohort(journal['targetBase']['services'])
-              if service != 'worker' and name(service, slot) in configured]
+              if service != worker_service and name(service, slot) in configured]
     if unused:
         runtime.dc('stop', *unused)
     save(runtime.stack_file, journal['oldStack'])
@@ -323,12 +345,13 @@ def abort(runtime, timeout=None):
     if not journal.get('rollback'):
         if 'candidateContainers' not in journal:
             # The process may have died just before/after Compose started workers.
-            worker = runtime.dc('ps', '-a', '-q', name('worker', journal['candidate']))
+            serving = front(journal['targetBase'])
+            worker = runtime.dc('ps', '-a', '-q', name(serving['worker'], journal['candidate']))
             if not worker:
                 journal['phase'] = 'preparing'
                 save(runtime.journal_file, journal)
                 return recover_preparing(runtime)
-            workload_drain.begin_worker(worker)  # Refuse unproven/failed workers.
+            begin_worker(worker, serving['drainMarker'])  # Refuse unproven/failed workers.
             journal['candidateContainers'] = {s: runtime.container(name(s, journal['candidate']))
                                                for s in cohort(journal['targetBase']['services'])
                                                if s in journal['targetBase']['services']}
@@ -347,6 +370,8 @@ def abort(runtime, timeout=None):
 def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt: None, timeout=None, schema=None):
     """Caller holds the deployment lock and verifies signed compatibility first."""
     timeout = READY_TIMEOUT if timeout is None else timeout
+    serving = front(target_base)
+    api, worker_service, marker = serving['service'], serving['worker'], serving['drainMarker']
     if runtime.journal_file.exists():
         journal = read(runtime.journal_file)
         if journal.get('mode') != 'fleet' or journal['targetBase'] != target_base:
@@ -363,11 +388,11 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
             raise RuntimeError('Previous proxy connections are still draining')
         active = stack['active']
         candidate = 'backend-green' if active == 'backend' else 'backend'
-        worker = workload_drain.begin_worker(runtime.container(name('worker', active)))
+        worker = begin_worker(runtime.container(name(worker_service, active)), marker)
         staged = copy.deepcopy(stack)
         staged['fleetBases'] = {active: old_base, candidate: target_base}
         for slot, base in staged['fleetBases'].items():
-            staged['images'][slot] = base['services']['backend']['image']
+            staged['images'][slot] = base['services'][api]['image']
         journal = {'mode': 'fleet', 'phase': 'preparing', 'oldStack': stack, 'staged': staged,
                    'id': uuid.uuid4().hex, 'retiringSlot': active,
                    'candidate': candidate, 'oldWorker': worker, 'targetBase': target_base,
@@ -384,7 +409,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
     candidate_services = [name(s, candidate) for s in target_cohort]
     schema = journal.get('schemaPlan')
     if journal['phase'] == 'migrating':
-        if runtime.schema(journal['oldContainers']['backend']) != schema['inputs'][0]:
+        if runtime.schema(journal['oldContainers'][api]) != schema['inputs'][0]:
             raise RuntimeError('Serving schema inputs differ from the signed migration plan')
         runtime.validate_config(configuration(staged, runtime.directory))
         save(runtime.compose_file, configuration(staged, runtime.directory))
@@ -394,12 +419,15 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
     if journal['phase'] == 'preparing':
         print(f'Generation update: preparing {candidate}; serving generation and dependencies stay running', file=sys.stderr, flush=True)
         save(runtime.compose_file, configuration(staged, runtime.directory))
-        dependencies = [s for s in candidate_services if s not in (name('backend', candidate), name('worker', candidate))]
+        dependencies = [s for s in candidate_services if s not in (name(api, candidate), name(worker_service, candidate))]
         runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', *dependencies)
         ready(runtime, dependencies, timeout)
-        runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', name('backend', candidate))
-        ready(runtime, [name('backend', candidate)], timeout)
-        observed = [runtime.schema(journal['oldContainers']['backend']), runtime.schema(runtime.container(candidate))]
+        runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', name(api, candidate))
+        ready(runtime, [name(api, candidate)], timeout)
+        inspect_schema = runtime.schema if serving['mode'] == 'python' else runtime.go_schema
+        observed = [inspect_schema(journal['oldContainers'][api]), inspect_schema(runtime.container(name(api, candidate)))]
+        if serving['mode'] == 'go' and any('\n' in value for value in observed):
+            raise RuntimeError('Go schema migrations are pending; explicit maintenance (api-init) required')
         if (schema and observed != schema['inputs']) or (not schema and observed[0] != observed[1]):
             raise RuntimeError('Schema/model inputs changed; retained generations require compatible schema')
         # Save intent before candidate workers can consume messages. Any failure
@@ -414,18 +442,19 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
                 if actual != container or info['State']['StartedAt'] != journal['candidateStarts'][service]:
                     raise RuntimeError('Candidate restarted or was replaced; retain dependencies and inspect before resuming')
         else:
-            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', name('worker', candidate))
-            proxy.docker('update', '--restart=' + target_base['services']['worker'].get('restart', 'always'),
-                         runtime.container(name('worker', candidate)))
+            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', name(worker_service, candidate))
+            proxy.docker('update', '--restart=' + target_base['services'][worker_service].get('restart', 'always'),
+                         runtime.container(name(worker_service, candidate)))
             journal['candidateContainers'] = {s: runtime.container(name(s, candidate)) for s in target_cohort}
             journal['candidateStarts'] = {s: proxy.inspect(c)['State']['StartedAt'] for s, c in journal['candidateContainers'].items()}
             save(runtime.journal_file, journal)
         ready(runtime, candidate_services, timeout)
-        workload_drain.begin_worker(runtime.container(name('worker', candidate)))
+        begin_worker(runtime.container(name(worker_service, candidate)), marker)
         journal['phase'] = 'switching'
         save(runtime.journal_file, journal)
     if journal['phase'] == 'switching':
-        receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], runtime.container(candidate),
+        receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], runtime.container(name(api, candidate)),
+                               port=serving['port'], health_path=serving['healthPath'],
                                gateway=runtime.container(name(engine, candidate)), drain_timeout=0)
         journal.update(phase='verifying', receipt=receipt)
         staged['active'] = candidate
@@ -442,17 +471,18 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         save(runtime.journal_file, journal)
     if journal['phase'] == 'rollback-switching':
         original = journal['oldStack']['active']
-        if not proxy.inspect(journal['oldContainers']['worker'])['State']['Running']:
-            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', name('worker', original))
-            proxy.docker('update', '--restart=always', runtime.container(name('worker', original)))
-            ready(runtime, [name('worker', original)], timeout)
-        receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], journal['oldContainers']['backend'],
+        if not proxy.inspect(journal['oldContainers'][worker_service])['State']['Running']:
+            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', name(worker_service, original))
+            proxy.docker('update', '--restart=always', runtime.container(name(worker_service, original)))
+            ready(runtime, [name(worker_service, original)], timeout)
+        receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], journal['oldContainers'][api],
+                               port=serving['port'], health_path=serving['healthPath'],
                                gateway=journal['oldContainers'][engine_service_in(journal['oldContainers'])], drain_timeout=0)
         staged['active'] = original
         journal.update(phase='draining', rollback=True, receipt=receipt, retiringSlot=candidate,
                        oldContainers=journal['candidateContainers'],
                        oldStarts=journal['candidateStarts'],
-                       oldWorker=workload_drain.begin_worker(journal['candidateContainers']['worker']))
+                       oldWorker=begin_worker(journal['candidateContainers'][worker_service], marker))
         save(runtime.stack_file, staged)
         save(runtime.compose_file, configuration(staged, runtime.directory))
         save(runtime.journal_file, journal)
@@ -460,7 +490,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         def save_worker(receipt):
             journal['oldWorker'] = receipt
             save(runtime.journal_file, journal)
-        retiring_worker = name('worker', journal['retiringSlot'])
+        retiring_worker = name(worker_service, journal['retiringSlot'])
         if journal['oldWorker'].get('status') == 'drained':
             # A resumed update waits only for retiring proxy connections: the
             # drained worker has exited and must not be looked up as running.
@@ -494,7 +524,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         journal['phase'] = 'committed'
         save(runtime.journal_file, journal)
     for service, container in journal['oldContainers'].items():
-        if service == 'worker':
+        if service == worker_service:
             continue
         info = proxy.inspect(container)
         old_name = name(journal['staged']['fleetBases'][journal['retiringSlot']]['services'][service].get('container_name', service), journal['retiringSlot'])

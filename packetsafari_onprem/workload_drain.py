@@ -28,16 +28,18 @@ print('DRAIN_READY='+json.dumps(expected <= actual))
     return result.returncode == 0 and bool(lines) and json.loads(lines[-1].split('=', 1)[1]) is True
 
 
-def begin_worker(container: str) -> dict:
+def begin_worker(container: str, marker: bool = True) -> dict:
+    """The Go worker has no shell and no marker file: it finishes on TERM and exits 0."""
     info = proxy.inspect(container)
     if not info['State']['Running']:
         raise RuntimeError('Cannot establish a drain contract for a stopped worker')
-    protocol = proxy.docker('exec', info['Id'], 'cat', '/tmp/packetsafari-worker-drained').stdout.strip()
-    if protocol != 'running':
-        raise RuntimeError('Worker does not advertise the warm-drain supervisor; maintenance bootstrap required')
+    if marker:
+        protocol = proxy.docker('exec', info['Id'], 'cat', '/tmp/packetsafari-worker-drained').stdout.strip()
+        if protocol != 'running':
+            raise RuntimeError('Worker does not advertise the warm-drain supervisor; maintenance bootstrap required')
     return {'containerId': info['Id'], 'startedAt': info['State']['StartedAt'],
             'imageId': info['Image'], 'restartPolicy': info['HostConfig']['RestartPolicy'],
-            'status': 'prepared'}
+            'status': 'prepared', **({} if marker else {'drainMarker': False})}
 
 
 def poll_worker(receipt: dict) -> dict:
@@ -68,7 +70,7 @@ def rearm_worker(receipt: dict, container: str) -> dict | None:
     if (info['Id'] == receipt['containerId'] and info['State']['StartedAt'] == receipt['startedAt']
             and info['Image'] == receipt['imageId']):
         return None
-    return begin_worker(container)
+    return begin_worker(container, receipt.get('drainMarker', True))
 
 
 def request_worker(receipt: dict, save_receipt) -> dict:
