@@ -26,16 +26,16 @@ def test_sizing_plan_leaves_index_concurrency_runtime_sized(monkeypatch, tmp_pat
     assert env["PACKETSAFARI_CELERY_INDEX_MEMORY_RESERVE_MIB"] == "4096"
     assert env["PACKETSAFARI_MAINTENANCE_STORAGE_CLEANUP_RESCHEDULE_ENABLED"] == "true"
     assert "MAINTENANCE_STORAGE_CLEANUP_RESCHEDULE_ENABLED" not in env
-    assert plan["services"]["worker"]["cpus"] == 24.0
-    assert plan["services"]["packet-gateway"]["cpus"] == 17.5
-    assert env["PACKETSAFARI_GATEWAY_ENGINE_MAX_PROCESSES"] == "16"
+    assert plan["services"]["worker"]["cpus"] == 17.5
+    assert plan["services"]["packet-engine"]["cpus"] == 24.0
+    assert env["PACKETSAFARI_GATEWAY_ENGINE_MAX_PROCESSES"] == "24"
     for service in plan["services"].values():
         assert service["memoryLimited"] is False
         assert "memLimit" not in service
-    assert plan["services"]["worker"]["memoryBytes"] >= 34 * operations.GIB
+    assert plan["services"]["packet-engine"]["memoryBytes"] >= 28 * operations.GIB
 
 
-def test_sizing_plan_keeps_index_task_memory_within_worker_limit(monkeypatch, tmp_path):
+def test_sizing_plan_keeps_index_task_memory_within_engine_limit(monkeypatch, tmp_path):
     layout = operations.runtime_layout(str(tmp_path), str(tmp_path))
 
     monkeypatch.setattr(
@@ -50,12 +50,12 @@ def test_sizing_plan_keeps_index_task_memory_within_worker_limit(monkeypatch, tm
 
     plan = operations._build_sizing_plan(layout, "auto")
     env = plan["env"]
-    worker_mib = int(plan["services"]["worker"]["memoryBytes"] / operations.MIB)
+    engine_mib = int(plan["services"]["packet-engine"]["memoryBytes"] / operations.MIB)
     reserve_mib = int(env["PACKETSAFARI_CELERY_INDEX_MEMORY_RESERVE_MIB"])
     per_task_mib = int(env["PACKETSAFARI_CELERY_INDEX_MEMORY_PER_TASK_MIB"])
 
     assert plan["effectiveProfile"] == "small"
-    assert per_task_mib <= worker_mib - reserve_mib
+    assert per_task_mib <= engine_mib - reserve_mib
     assert per_task_mib < 3072
 
 
@@ -213,7 +213,7 @@ def test_sizing_compose_resolves_worker_concurrency_at_container_start(tmp_path)
     plan = {
         "services": {
             name: {"cpus": 1, "memoryLimited": False}
-            for name in ("frontend", "backend", "worker", "postgres", "redis", "packet-gateway", "audit-forwarder")
+            for name in ("frontend", "backend", "worker", "postgres", "redis", "packet-engine", "audit-forwarder")
         },
         "env": {},
     }
@@ -239,7 +239,7 @@ def test_sizing_compose_omits_frontend_when_base_compose_has_no_frontend(tmp_pat
     plan = {
         "services": {
             name: {"cpus": 1, "memoryLimited": False}
-            for name in ("frontend", "backend", "worker", "postgres", "redis", "packet-gateway", "audit-forwarder")
+            for name in ("frontend", "backend", "worker", "postgres", "redis", "packet-engine", "audit-forwarder")
         },
         "env": {},
     }

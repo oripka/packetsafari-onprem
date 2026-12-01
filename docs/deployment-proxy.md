@@ -37,7 +37,7 @@ subsequent production generation rollout or a three-second outage target.
 | Backend API | Candidate readiness, proxy switch, connection drain, retirement. | Compatible schema and same task protocol required. |
 | Worker, Agent runner, Sharkd | Both generations run; TERM stops old Celery intake and waits for every worker child. Old runner/socket/workspaces and Sharkd remain until jobs and proxy connections drain. | No forced termination on timeout. External unmanaged consumers are outside this ownership contract. |
 | Agent stream gateway | Separate generation; old gateway remains while old jobs and proxy connections exist. | Real Agent model-backed continuity remains unqualified. |
-| DNS, outbound proxy, firewall, deployment proxy | Reused when unchanged; changed image/configuration is rejected. | No overlap contract; explicit maintenance transition required. |
+| Outbound proxy, Compose networks, deployment proxy | Reused when unchanged; changed image/configuration is rejected. | No overlap contract; explicit maintenance transition required. |
 | Database, Redis, migrations | Shared and unchanged; no migrations in a generation update. | Schema drift is rejected, not declared compatible automatically. |
 | Static frontend / CloudFront | Published by `--fast`, separately from host update. | Not atomic with host promotion; frontend/API overlap must remain compatible. Container-fronted on-prem fleets are rejected. |
 
@@ -166,7 +166,7 @@ Host activation is opt-in. Local tests do not qualify the live CloudFront path;
 verify the origin peer and public routes during first adoption.
 It requires the signed installed manifest to include `images.deployment-proxy`
 with a registry digest, the image-derived runtime contract, warm-drain worker
-support and firewall rules for `.26` through `.29` and `.31`. Existing SaaS hosts
+support and the internal (network-isolated) app network. Existing SaaS hosts
 use one explicitly interrupting, resumable command to install these prerequisites
 and activate the proxy with a reviewed ingress policy:
 
@@ -322,6 +322,46 @@ Services are interrupted. Hosts without an activated fleet can interrupt jobs
 and connections; activated fleets use the existing maintenance drain controller.
 An already pending fleet transaction retains its original controller when resumed.
 SaaS still requires explicit `--maintenance` for interrupting application updates.
+
+### Engine service rename (packet-gateway to packet-engine)
+
+A release that names a `packet-engine` image renders the engine service as
+`packet-engine` (container `packetsafari-packet-engine`, green copy
+`packet-engine-green`): it runs standalone (no backend package, no database
+settings; capture access is checked with the backend of its own generation), and
+the worker, which no longer has an engine, forwards to it. The old host name
+`packet-gateway` stays as a network alias of the base engine service for one
+release; green copies never carry it. Releases that name a `packet-gateway`
+image, or no engine image at all (built before releases shipped one; the worker
+then carries the engine), keep their old topology. A manifest built after that
+point without any engine image is refused.
+
+The first update across the rename changes service definitions, so it is never a
+fleet update: the strategy check reports `maintenance-required` before anything
+is replaced (SaaS: repeat with `--maintenance`; on-prem selects maintenance by
+default). Maintenance stops and removes the old `packet-gateway` containers while
+the old Compose file still names them, then starts `packet-engine` on the same
+static addresses (172.20.0.23, green 172.20.0.31). Hosts without an activated
+fleet remove the old container after the target Compose file is rendered and
+before the backup. A rollback across the rename removes the newer container the
+same way. The doctor check is now named `packet_engine`.
+
+## Network isolation instead of the egress DNS and firewall helpers
+
+From 1 Dec 2026 the template has no `egress-dns` and no `egress-firewall`. The app network
+`packetsafari` is `internal: true` (no route out), `egressclients` (internal) connects
+`egress-ironproxy` with backend and worker, `egressmon` is the proxy's only outside network,
+and only the frontend and the deployment proxy publish host ports; they also join `edge`, which
+has no NAT. Backend, engine service, PostgreSQL and Redis publish nothing. Proxy activation therefore
+no longer takes the backend's or the engine's published port: the deployment proxy publishes 8080 and
+(without a frontend container) 4448 itself. A static SaaS host has no ingress until the proxy is active. Docker's embedded DNS answers service names and does not
+forward outside names on internal networks. The change edits shared networks, so it is a
+maintenance update. On the first `up` with the new file, `packetsafari-ops` removes the old
+helper containers and their `PACKETSAFARI_EGRESS_ENFORCE` iptables chain, and, while the app
+network is still the old non-internal one, runs `docker compose down --remove-orphans`
+(volumes stay) so Compose recreates the networks. The doctor check `network_isolation`
+fails while the old network or helpers remain. Background: the app repo's
+`documentation/todo/egress-simplification.md`.
 
 ### Trusted ingress
 

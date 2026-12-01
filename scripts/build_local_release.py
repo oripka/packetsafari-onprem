@@ -25,13 +25,11 @@ APP_SERVICES = {
 }
 APP_DOCKERFILE_SERVICES = {
     "egress-ironproxy": "configuration/iron-proxy/Dockerfile",
-    "egress-firewall": "configuration/egress-firewall/Dockerfile",
 }
 IMAGE_REPOSITORY_PREFIX = "packetsafari"
 INFRA_IMAGES = {
     "redis": "redis:8.2.9-bookworm@sha256:7d1e4ce8b9395088377ab382d1f6cfdbd13b3690795198a0399ab8d683064d6d",
     "postgres": "postgres:16",
-    "egress-dns": "coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
 }
 
 

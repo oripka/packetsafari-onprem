@@ -4,21 +4,6 @@ x-packetsafari-journald-logging: &packetsafari-journald-logging
     tag: "packetsafari/{{.Name}}/{{.ID}}"
 
 services:
-  egress-dns:
-    image: "{{ egress_dns_image }}"
-    container_name: packetsafari-egress-dns
-    restart: always
-    logging: *packetsafari-journald-logging
-    command:
-      - -conf
-      - /etc/coredns/Corefile
-    volumes:
-      - "{{ host_runtime_root }}/configuration/dns/Corefile:/etc/coredns/Corefile:ro"
-      - "{{ host_runtime_root }}/configuration/dns/internal.hosts:/etc/coredns/internal.hosts:ro"
-    networks:
-      packetsafari:
-        ipv4_address: 172.20.0.3
-
   egress-ironproxy:
     image: "{{ egress_ironproxy_image }}"
     container_name: packetsafari-egress-ironproxy
@@ -42,30 +27,8 @@ services:
       timeout: 5s
       retries: 20
     networks:
-      packetsafari:
-        ipv4_address: 172.20.0.2
-
-  egress-firewall:
-    image: "{{ egress_firewall_image }}"
-    container_name: packetsafari-egress-firewall
-    restart: always
-    logging: *packetsafari-journald-logging
-    command:
-      - /bin/bash
-      - /usr/local/bin/run_egress_firewall.sh
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_ADMIN
-    security_opt:
-      - no-new-privileges:true
-    network_mode: host
-    stop_grace_period: 3s
-    depends_on:
-      egress-ironproxy:
-        condition: service_healthy
-    volumes:
-      - "{{ host_runtime_root }}/configuration/egress-firewall/run_egress_firewall.sh:/usr/local/bin/run_egress_firewall.sh:ro"
+      egressclients: {}
+      egressmon: {}
 
   frontend:
     image: "{{ frontend_image }}"
@@ -77,6 +40,7 @@ services:
     environment:
       NUXT_PUBLIC_API_BASE: "${NUXT_PUBLIC_API_BASE:-/api/v2/}"
       NUXT_PUBLIC_SHARKD_WS_URL: "${NUXT_PUBLIC_SHARKD_WS_URL:-}"
+{{ frontend_acme_environment }}
     # TLS in this container (PACKETSAFARI_TLS_MODE=files|acme in the runtime env, docs/tls.md): set
     # PACKETSAFARI_TLS_HTTP_PUBLISH=80 and PACKETSAFARI_TLS_HTTPS_PUBLISH=443 to publish it, and
     # PACKETSAFARI_FRONTEND_PUBLISH=127.0.0.1:3000 to keep the plain port for the host only. The defaults
@@ -88,16 +52,19 @@ services:
     volumes:
       - "{{ host_runtime_root }}/configuration/tls:/etc/packetsafari/tls:ro"
       - "{{ host_runtime_root }}/state/acme:/var/lib/packetsafari-acme"
+{{ frontend_acme_volume }}
     depends_on:
       backend:
         condition: service_started
       agent-stream-gateway:
         condition: service_healthy
-      packet-gateway:
+      {{ engine_service }}:
         condition: service_healthy
     networks:
       packetsafari:
         ipv4_address: 172.20.0.30
+      edge: {}
+{{ frontend_acme_network }}
 
   storage-init:
     image: "{{ backend_image }}"
@@ -124,14 +91,9 @@ services:
       - packetsafari-storage:/storage
       - packetsafari-codexruntime:/var/lib/packetsafari/codex
       - "{{ host_runtime_root }}:{{ container_runtime_root }}"
-    depends_on:
-      egress-dns:
-        condition: service_started
     networks:
       packetsafari:
         ipv4_address: 172.20.0.24
-    dns:
-      - 172.20.0.3
 
   agent-stream-gateway:
     image: "{{ agent_stream_gateway_image }}"
@@ -182,8 +144,6 @@ services:
     networks:
       packetsafari:
         ipv4_address: 172.20.0.22
-    dns:
-      - 172.20.0.3
 
   backend:
     image: "{{ backend_image }}"
@@ -212,8 +172,8 @@ services:
       PACKETSAFARI_RUNTIME_CACHE_REDIS_DB: "0"
       PACKETSAFARI_RUNTIME_CHECKPOINT_REDIS_DB: "0"
       AI_AGENT_STREAM_GATEWAY_INTERNAL_URL: "${AI_AGENT_STREAM_GATEWAY_INTERNAL_URL:-http://agent-stream-gateway:8091}"
-      # The backend image has no packet engine: its engine requests run on the gateway.
-      PACKETSAFARI_ENGINE_REMOTE_URL: "http://packet-gateway:8092"
+      # The backend image has no packet engine: its engine requests run on the engine service.
+      PACKETSAFARI_ENGINE_REMOTE_URL: "http://{{ engine_service }}:8092"
       AI_AGENT_STREAM_TICKET_SECRET: "${AI_AGENT_STREAM_TICKET_SECRET:?required}"
       AI_AGENT_STREAM_TICKET_TTL_SECONDS: "${AI_AGENT_STREAM_TICKET_TTL_SECONDS:-30}"
       APP_BASE_URL: "${APP_BASE_URL:-}"
@@ -225,14 +185,10 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-gateway,storage-init,egress-ironproxy,egress-dns,.svc.packetsafari.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-engine,packet-gateway,storage-init,egress-ironproxy,.svc.packetsafari.internal,172.20.0.0/24}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
-    # Only the host's own tools use this port where a frontend container serves the browser
-    # (PACKETSAFARI_BACKEND_PUBLISH=127.0.0.1:8080 there). Static SaaS keeps it open for its CDN origin.
-    ports:
-      - "${PACKETSAFARI_BACKEND_PUBLISH:-8080}:80"
     healthcheck:
       test:
         [
@@ -260,19 +216,14 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
-      egress-dns:
-        condition: service_started
       egress-ironproxy:
         condition: service_healthy
-      egress-firewall:
-        condition: service_started
       agent-stream-gateway:
         condition: service_healthy
     networks:
       packetsafari:
         ipv4_address: 172.20.0.20
-    dns:
-      - 172.20.0.3
+      egressclients: {}
 
   worker:
     image: "{{ worker_image }}"
@@ -285,6 +236,7 @@ services:
     env_file:
       - "{{ runtime_env_path }}"
     environment:
+{{ worker_engine_environment }}
       PACKETSAFARI_VANILLA_CLI_SOCKET: /run/packetsafari-cli/runner.sock
       PACKETSAFARI_STORAGE_EXTERNAL_DIR: /storage
       PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"
@@ -312,7 +264,7 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-gateway,storage-init,egress-ironproxy,egress-dns,.svc.packetsafari.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-engine,packet-gateway,storage-init,egress-ironproxy,.svc.packetsafari.internal,172.20.0.0/24}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
@@ -403,23 +355,19 @@ services:
       - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro
     depends_on:
 {{ agent_cli_runner_dependency }}
+{{ worker_engine_dependency }}
       storage-init:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
         condition: service_started
-      egress-dns:
-        condition: service_started
       egress-ironproxy:
         condition: service_healthy
-      egress-firewall:
-        condition: service_started
     networks:
       packetsafari:
         ipv4_address: 172.20.0.21
-    dns:
-      - 172.20.0.3
+      egressclients: {}
 
   agent-cli-runner:
     image: "{{ agent_cli_runner_image }}"
@@ -466,8 +414,6 @@ services:
     networks:
       packetsafari:
         ipv4_address: 172.20.0.10
-    dns:
-      - 172.20.0.3
 
   redis:
     image: "{{ redis_image }}"
@@ -483,12 +429,16 @@ services:
     networks:
       packetsafari:
         ipv4_address: 172.20.0.11
-    dns:
-      - 172.20.0.3
 
-  packet-gateway:
-    image: "{{ packet_gateway_image }}"
-    container_name: packetsafari-packet-gateway
+  # The engine service: the only container with packet engines. It answers the browser's
+  # packet endpoint and the engine requests the backend and the worker forward to it.
+  # Releases before the rename render it as "packet-gateway" with their old settings.
+  # Command, health check and Python-only settings follow the release: the Rust engine
+  # service (`packet-engine gateway`, no shell or Python in the image) or the Python one
+  # (scripts/render_compose.py, compose_defaults.engine_service_runs_rust).
+  {{ engine_service }}:
+    image: "{{ packet_engine_image }}"
+    container_name: packetsafari-{{ engine_service }}
     user: backendu
     init: true
     restart: always
@@ -497,23 +447,16 @@ services:
     env_file:
       - "{{ runtime_env_path }}"
     environment:
-      PYTHONPATH: /app
-      PACKETSAFARI_RUNTIME_ROLE: packet_gateway
-      PACKETSAFARI_SKIP_SERVICE_INIT: "true"
+{{ engine_environment }}
       PACKETSAFARI_STORAGE_EXTERNAL_DIR: /storage
-      PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"
       PACKETSAFARI_NATIVE_BULK_ANALYSIS_OUTPUT_ROOT: /storage/analysis/runtime
       PACKETSAFARI_PACKET_GATEWAY_PORT: "8092"
-      # Private engine processes per gateway; host sizing overrides this.
+      # Private engine processes of the engine service; host sizing overrides this.
       PACKETSAFARI_ENGINE_MAX_PROCESSES: "8"
-    command: ["python3", "-m", "packetsafari.packet_gateway"]
-    {{ packet_gateway_network_exposure }}
+    command: {{ engine_command }}
+    {{ packet_engine_network_exposure }}
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "python3 -c \"import http.client,sys; c=http.client.HTTPConnection('127.0.0.1',8092,timeout=3); c.request('GET','/healthz'); r=c.getresponse(); r.read(1024); sys.exit(0 if 200 <= r.status < 300 else 1)\""
-        ]
+      test: {{ engine_healthcheck }}
       interval: 10s
       timeout: 5s
       retries: 6
@@ -524,15 +467,11 @@ services:
     depends_on:
       storage-init:
         condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      egress-dns:
-        condition: service_started
+{{ engine_postgres_dependency }}
     networks:
       packetsafari:
         ipv4_address: 172.20.0.23
-    dns:
-      - 172.20.0.3
+{{ engine_network_aliases }}
 
   audit-forwarder:
     image: "{{ vector_image }}"
@@ -551,6 +490,16 @@ services:
 networks:
   packetsafari:
     driver: bridge
+    internal: true
     ipam:
       config:
         - subnet: 172.20.0.0/24
+  egressclients:
+    driver: bridge
+    internal: true
+  egressmon:
+    driver: bridge
+  edge:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

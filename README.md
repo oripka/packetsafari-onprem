@@ -163,7 +163,7 @@ Recommended starting point for small production deployments:
 - RAM: 16 GiB
 - Disk: 200 GiB root or data volume
 
-Heavy PCAP ingestion benefits directly from CPU and memory. For frequent large captures or multi-user analysis, start at 4-8 vCPU and 32 GiB RAM, then use `packetsafari-ops tune --apply` after resizing so worker, packet gateway, Redis, and PostgreSQL limits match the host. `packetsafari-ops status`, `update`, `upgrade`, and `tune` report a stale-sizing warning when the saved runtime sizing was generated for a different CPU or RAM shape.
+Heavy PCAP ingestion benefits directly from CPU and memory. For frequent large captures or multi-user analysis, start at 4-8 vCPU and 32 GiB RAM, then use `packetsafari-ops tune --apply` after resizing so worker, engine service, Redis, and PostgreSQL limits match the host. `packetsafari-ops status`, `update`, `upgrade`, and `tune` report a stale-sizing warning when the saved runtime sizing was generated for a different CPU or RAM shape.
 
 Bootstrap installs these packages automatically on Ubuntu when it is run as root. To install them manually, or to disable automatic package installation with `PACKETSAFARI_ONPREM_INSTALL_HOST_DEPS=false`, use:
 
@@ -180,11 +180,17 @@ deployment commands with `sudo`.
 Expose only the ports needed for the deployment:
 
 - `22/tcp` for operator SSH
-- `3000/tcp` for the frontend if accessed directly
-- `8080/tcp` for backend health/API if accessed directly
+- `3000/tcp` for the frontend if accessed directly (with TLS: `80/tcp` and `443/tcp`)
+- `8080/tcp` and `4448/tcp` only where the deployment proxy is the ingress (static SaaS)
+
+Only the frontend and the deployment proxy publish host ports. Backend, engine service, PostgreSQL and Redis
+publish none; they sit only on the internal app network.
 
 The frontend proxies browser WebSocket traffic from the same-origin `/sharkd`
-path to the internal packet gateway service. Do not expose `4448/tcp` publicly. Set
+path to the internal engine service (`packet-engine`; `packet-gateway` in releases
+before the rename, and an alias of `packet-engine` for one release after it). It is the
+only container with packet engines: the backend and the worker forward their engine
+requests to it. Do not expose `4448/tcp` publicly. Set
 `NUXT_PUBLIC_SHARKD_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.
@@ -259,7 +265,8 @@ Egress mode defaults to `allowlist`. Customer-operated on-prem deployments may
 explicitly select `unrestricted`; proxy-routed HTTP(S) traffic still traverses
 IronProxy and remains logged, but destinations outside the allowlist are
 permitted and recorded as warnings. Direct arbitrary-protocol egress remains
-blocked by the deployment firewall. Select `allowlist` to restore default-deny
+impossible: app containers sit only on internal Docker networks, and only
+`egress-ironproxy` has a route out. Select `allowlist` to restore default-deny
 enforcement. The selected mode is retained across upgrades. SaaS deployments
 cannot select unrestricted mode.
 
@@ -558,9 +565,7 @@ The installer expects `images` to be a flat map of digest-pinned image reference
     "worker": "registry.example.com/packetsafari/backend@sha256:...",
     "redis": "registry.example.com/packetsafari/redis-stack-server@sha256:...",
     "postgres": "registry.example.com/packetsafari/postgres@sha256:...",
-    "egress-dns": "registry.example.com/packetsafari/egress-dns@sha256:...",
-    "egress-ironproxy": "registry.example.com/packetsafari/egress-ironproxy@sha256:...",
-    "egress-firewall": "registry.example.com/packetsafari/egress-firewall@sha256:..."
+    "egress-ironproxy": "registry.example.com/packetsafari/egress-ironproxy@sha256:..."
   }
 }
 ```
@@ -577,9 +582,7 @@ packetsafari-10.0.1-offline.tar.zst
   images/
     frontend.tar.zst
     backend.tar.zst
-    egress-dns.tar.zst
     egress-ironproxy.tar.zst
-    egress-firewall.tar.zst
     redis.tar.zst
     postgres.tar.zst
   image-metadata.json

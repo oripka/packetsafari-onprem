@@ -8,7 +8,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from packetsafari_onprem.storage import render_volume_block  # noqa: E402
-from packetsafari_onprem.compose_defaults import REDIS_PLAIN_IMAGE, REDIS_STACK_IMAGE, redis_command  # noqa: E402
+from packetsafari_onprem.compose_defaults import (  # noqa: E402
+    ENGINE_SERVICE,
+    LEGACY_ENGINE_SERVICE,
+    REDIS_PLAIN_IMAGE,
+    REDIS_STACK_IMAGE,
+    engine_release,
+    engine_service_runs_rust,
+    redis_command,
+)
 
 
 def image_ref(images: dict, key: str, default: str = "") -> str:
@@ -38,12 +46,114 @@ def _omit_frontend(manifest: dict, profile: str) -> bool:
     return _truthy(config.get("staticFrontend")) or _truthy(config.get("omitFrontendService"))
 
 
-def _packet_gateway_network_exposure(manifest: dict, profile: str) -> str:
-    """Static SaaS publishes the browser packet endpoint (host 4448) itself; a
-    frontend container proxies /sharkd to the gateway's internal port."""
-    if profile == "saas" and _omit_frontend(manifest, profile):
-        return 'ports:\n      - "4448:8092"'
+def _packet_engine_network_exposure(manifest: dict, profile: str) -> str:
+    """Only the frontend and the deployment proxy publish host ports; the browser
+    packet endpoint is the frontend's /sharkd or the deployment proxy's 4448."""
     return 'expose:\n      - "8092"'
+
+
+ACME_DEFAULT_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
+
+
+def _runtime_env(path: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip().removeprefix("export ").strip()] = value.strip().strip("'\"")
+    return values
+
+
+def acme_enabled(runtime_env: dict[str, str]) -> bool:
+    return str(runtime_env.get("PACKETSAFARI_TLS_MODE") or "").strip().lower() == "acme"
+
+
+def _frontend_acme_values(runtime_env: dict[str, str]) -> dict[str, str]:
+    if not acme_enabled(runtime_env):
+        return {"frontend_acme_environment": "", "frontend_acme_volume": "", "frontend_acme_network": ""}
+    return {
+        "frontend_acme_environment": (
+            '      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"\n'
+            '      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"\n'
+            '      NO_PROXY: "localhost,127.0.0.1,::1,backend,agent-stream-gateway,packet-engine,packet-gateway,.svc.packetsafari.internal,172.20.0.0/24"\n'
+            "      PACKETSAFARI_TLS_ACME_PROXY_CA_FILE: /etc/packetsafari/egress-proxy/ca.crt"
+        ),
+        "frontend_acme_volume": "      - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro",
+        "frontend_acme_network": "      egressclients: {}",
+    }
+
+
+_PYTHON_ENGINE_ENVIRONMENT = (
+    "      PYTHONPATH: /app\n"
+    "      PACKETSAFARI_RUNTIME_ROLE: packet_gateway\n"
+)
+_PYTHON_ENGINE_PROCESS = {
+    "engine_command": json.dumps(["python3", "-m", "packetsafari.packet_gateway"]),
+    "engine_healthcheck": json.dumps([
+        "CMD-SHELL",
+        "python3 -c \"import http.client,sys; c=http.client.HTTPConnection('127.0.0.1',8092,timeout=3); "
+        "c.request('GET','/healthz'); r=c.getresponse(); r.read(1024); sys.exit(0 if 200 <= r.status < 300 else 1)\"",
+    ]),
+}
+# `packet-engine gateway` (image FROM scratch): no shell, so the health check is the
+# binary's own GET /healthz mode (3 s timeout, exit 0/1).
+_RUST_ENGINE_PROCESS = {
+    "engine_command": json.dumps(["/usr/local/bin/packet-engine", "gateway"]),
+    "engine_healthcheck": json.dumps(["CMD", "/usr/local/bin/packet-engine", "gateway", "--health"]),
+}
+
+
+def _engine_topology(engine_service: str, rust: bool = False) -> dict[str, str]:
+    """Service settings that differ between a release after the rename (standalone
+    engine service, worker forwards to it) and one before it (unchanged topology).
+    `rust`: the packet-engine image runs `packet-engine gateway` instead of the Python
+    service (compose_defaults.engine_service_runs_rust)."""
+    if engine_service == LEGACY_ENGINE_SERVICE:
+        return {
+            "worker_engine_environment": "",
+            "worker_engine_dependency": "",
+            "engine_environment": (
+                _PYTHON_ENGINE_ENVIRONMENT
+                + '      PACKETSAFARI_SKIP_SERVICE_INIT: "true"\n'
+                '      PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"'
+            ),
+            **_PYTHON_ENGINE_PROCESS,
+            "engine_postgres_dependency": "      postgres:\n        condition: service_healthy",
+            "engine_network_aliases": "",
+        }
+    return {
+        "worker_engine_environment": (
+            "      # The worker image has no packet engine: its engine requests run on the engine service.\n"
+            f'      PACKETSAFARI_ENGINE_REMOTE_URL: "http://{ENGINE_SERVICE}:8092"'
+        ),
+        "worker_engine_dependency": f"      {ENGINE_SERVICE}:\n        condition: service_healthy",
+        "engine_environment": (
+            "      # No backend package and no database. Capture access is checked\n"
+            "      # with the backend over signed HTTP.\n"
+            '      PACKETSAFARI_CAPTURE_ACCESS_URL: "http://backend:80"'
+        ) if rust else (
+            _PYTHON_ENGINE_ENVIRONMENT
+            + "      # Standalone: no backend package and no database. Capture access is checked\n"
+            "      # with the backend over signed HTTP.\n"
+            '      PACKETSAFARI_GATEWAY_STANDALONE: "1"\n'
+            '      PACKETSAFARI_CAPTURE_ACCESS_URL: "http://backend:80"'
+        ),
+        **(_RUST_ENGINE_PROCESS if rust else _PYTHON_ENGINE_PROCESS),
+        "engine_postgres_dependency": "",
+        # The old host name stays for one release (NO_PROXY lists name both); remove
+        # the alias after the first release that ships the rename to packet-engine.
+        "engine_network_aliases": (
+            "        # Old host name, kept for one release; remove after the first release that ships the rename.\n"
+            "        aliases:\n"
+            f"          - {LEGACY_ENGINE_SERVICE}"
+        ),
+    }
 
 
 def _remove_service_block(compose_text: str, service: str) -> str:
@@ -80,32 +190,34 @@ def main(argv: list[str] | None = None) -> int:
     images = manifest.get("images") or {}
     backend_image = image_ref(images, "backend")
     agent_cli_image = image_ref(images, "agent-cli-runner")
+    try:
+        engine_service, engine_image = engine_release(manifest)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     values = {
         "frontend_image": image_ref(images, "frontend"),
         "backend_image": backend_image,
         "agent_stream_gateway_image": image_ref(images, "agent-stream-gateway", backend_image),
         "worker_image": image_ref(images, "worker", backend_image),
-        # Releases before the slim gateway image ship no "packet-gateway" entry; the gateway then runs from the worker image.
-        "packet_gateway_image": image_ref(images, "packet-gateway", image_ref(images, "worker", backend_image)),
+        # "packet-engine" from the rename on, "packet-gateway" before it; releases before the
+        # own engine image ran it from the worker image (compose_defaults.engine_release).
+        "engine_service": engine_service,
+        "packet_engine_image": engine_image,
+        **_engine_topology(engine_service, engine_service_runs_rust(manifest, engine_service)),
         "agent_cli_runner_image": agent_cli_image,
         "agent_cli_runner_dependency": (
             "      agent-cli-runner:\n        condition: service_healthy" if agent_cli_image else ""
         ),
         "redis_image": image_ref(images, "redis", REDIS_STACK_IMAGE if args.profile == "saas" else REDIS_PLAIN_IMAGE),
         "postgres_image": image_ref(images, "postgres", "postgres:16"),
-        "egress_dns_image": image_ref(
-            images,
-            "egress-dns",
-            "coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
-        ),
         "egress_ironproxy_image": image_ref(images, "egress-ironproxy"),
-        "egress_firewall_image": image_ref(images, "egress-firewall"),
         "vector_image": image_ref(images, "vector", "timberio/vector:0.39.0-alpine"),
         "runtime_env_path": args.runtime_env_path,
         "ironproxy_env_path": args.ironproxy_env_path,
         "host_runtime_root": args.host_runtime_root,
         "container_runtime_root": args.container_runtime_root,
-        "packet_gateway_network_exposure": _packet_gateway_network_exposure(manifest, args.profile),
+        "packet_engine_network_exposure": _packet_engine_network_exposure(manifest, args.profile),
+        **_frontend_acme_values(_runtime_env(args.runtime_env_path)),
         "volume_definitions": render_volume_block(Path(args.data_root) if str(args.data_root or "").strip() else None),
         "redis_command": redis_command(args.profile),
         "worker_supervisor_init": (
@@ -120,9 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         "worker_image",
         "redis_image",
         "postgres_image",
-        "egress_dns_image",
         "egress_ironproxy_image",
-        "egress_firewall_image",
     ]
     if not _omit_frontend(manifest, args.profile):
         required_image_keys.insert(0, "frontend_image")

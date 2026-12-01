@@ -26,7 +26,7 @@ def test_data_restore_stops_current_capture_readers_before_replacing_compose(mon
     monkeypatch.setattr(operations, "validate_data_snapshot", lambda *a: events.append("validate"))
     def stop(actual, *, services, timeout):
         assert actual is layout
-        assert "worker" in services and "packet-gateway" in services and "agent-cli-runner" in services
+        assert "worker" in services and "packet-engine" in services and "agent-cli-runner" in services
         assert timeout == 120
         events.append("stop")
     monkeypatch.setattr(operations, "docker_compose_stop", stop)

@@ -215,7 +215,7 @@
     "redis": {
       "egress_mode": "no-egress-expected"
     },
-    "packet-gateway": {
+    "packet-engine": {
       "egress_mode": "no-egress-expected"
     },
     "worker": {

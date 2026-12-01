@@ -62,7 +62,7 @@ def test_bootstrap_gateway_failure_restores_compose_and_removes_marker(tmp_path,
     runtime = Runtime(tmp_path / 'rolling', current, ['docker', 'compose', '-f', str(current)])
     base = {'services': {'backend': {'image': 'backend', 'container_name': 'packetsafari-backend',
                                     'networks': {'app': {}}, 'ports': [{'target': 80, 'published': '8080'}]},
-                         'packet-gateway': {'image': 'worker', 'networks': {'app': {}},
+                         'packet-engine': {'image': 'packet-engine', 'networks': {'app': {}},
                                             'ports': [{'target': 8092, 'published': '4448'}]}},
             'networks': {'app': {}}}
     monkeypatch.setattr(runtime, 'validate_config', lambda _: None)
@@ -72,7 +72,7 @@ def test_bootstrap_gateway_failure_restores_compose_and_removes_marker(tmp_path,
 
     def compose(*args):
         calls.append(args)
-        if args[:4] == ('up', '-d', '--no-deps', 'packet-gateway') and not failed[0]:
+        if args[:4] == ('up', '-d', '--no-deps', 'packet-engine') and not failed[0]:
             failed[0] = True
             raise RuntimeError('simulated gateway startup failure')
         return ''
@@ -82,7 +82,7 @@ def test_bootstrap_gateway_failure_restores_compose_and_removes_marker(tmp_path,
                         lambda *a, **kw: SimpleNamespace(returncode=0))
     with pytest.raises(RuntimeError, match='simulated gateway'):
         bootstrap(runtime, base, proxy_name='packetsafari-deployment-proxy', proxy_image='proxy')
-    assert ('up', '-d', '--no-deps', 'packet-gateway') in calls
+    assert ('up', '-d', '--no-deps', 'packet-engine') in calls
     assert current.read_text() == 'serving-compose'
     assert not runtime.stack_file.exists()
 

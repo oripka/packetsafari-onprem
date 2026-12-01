@@ -55,7 +55,8 @@ AI_DEFAULT_URLS = {
     "openrouter": "https://openrouter.ai/api/v1",
 }
 # Hosts the backend can reach without an egress approval (mirrors ai_egress_approval.py).
-INTERNAL_HOSTS = {"localhost", "127.0.0.1", "::1", "backend", "worker", "packet-gateway", "agent-stream-gateway"}
+# "packet-gateway" is the engine service's old host name (a network alias for one release).
+INTERNAL_HOSTS = {"localhost", "127.0.0.1", "::1", "backend", "worker", "packet-engine", "packet-gateway", "agent-stream-gateway"}
 INTERNAL_SUFFIXES = (".svc.packetsafari.internal",)
 
 AIRGAPPED_DEFAULTS = {
@@ -305,7 +306,7 @@ def step_deployment(ctx: SetupContext) -> None:
         env = operations.parse_env_file(ctx.layout.runtime_env_path) if ctx.layout.runtime_env_path.exists() else {}
         current_policy = str(env.get("PACKETSAFARI_CONNECTIVITY_POLICY") or "connected")
     _say("  The address users type in the browser. Without a TLS proxy of your own, keep http://<host>:3000 here")
-    _say("  and turn HTTPS on afterwards with `sudo packetsafari-ops tls enable` (your certificate or Let's Encrypt).")
+    _say("  and turn HTTPS on afterwards with `sudo packetsafari-ops tls enable` (your certificate, or Let's Encrypt through the egress proxy; off by default).")
     url = ask_text(ctx, "public_url", "Public URL", default=str(ctx.values.get("APP_BASE_URL") or "") or "http://" + _default_hostname() + ":3000",
                    required=True, validator=_valid_url).rstrip("/")
     policy = ask_choice(ctx, "connectivity_policy", "How is this server connected?", [

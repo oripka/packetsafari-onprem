@@ -12,12 +12,22 @@ import shutil
 
 from . import deployment_proxy as proxy
 from . import workload_drain
+from .compose_defaults import ENGINE_SERVICE, LEGACY_ENGINE_SERVICE, engine_release, engine_service_in
 from .schema_upgrade import plan as schema_plan
 from .rolling_update import read, save, compose_config
 
-COHORT = ('backend', 'worker', 'agent-stream-gateway', 'agent-cli-runner', 'packet-gateway')
+COHORT = ('backend', 'worker', 'agent-stream-gateway', 'agent-cli-runner', ENGINE_SERVICE)
+# The engine service of a base from before the rename keeps its old name and the same green address.
 GREEN_IP = {'backend': '172.20.0.27', 'worker': '172.20.0.28',
-            'agent-stream-gateway': '172.20.0.29', 'packet-gateway': '172.20.0.31'}
+            'agent-stream-gateway': '172.20.0.29', ENGINE_SERVICE: '172.20.0.31', LEGACY_ENGINE_SERVICE: '172.20.0.31'}
+RENAME_NEEDS_MAINTENANCE = ('The engine service is renamed from packet-gateway to packet-engine (or back); its settings '
+                            'and the worker change with it, so this update needs maintenance (--maintenance)')
+
+
+def cohort(services):
+    """COHORT with the engine service under the name this base, journal or manifest uses."""
+    engine = engine_service_in(services)
+    return tuple(engine if service == ENGINE_SERVICE else service for service in COHORT)
 
 
 def pin_release(runtime, manifest_path):
@@ -38,16 +48,20 @@ def release_images(current, target, backup_mode):
         if current.get(key) != target.get(key):
             raise ValueError(f'{key} changed; no automatic maintenance fallback')
     from .rolling_update import image_ref
+    engine = engine_release(target)[0]
+    if engine_release(current, strict=False)[0] != engine:
+        raise ValueError(RENAME_NEEDS_MAINTENANCE)
+    names = cohort({engine})
     before = {k: image_ref(v) for k, v in current['images'].items()}
     after = {k: image_ref(v) for k, v in target['images'].items()}
     for key in set(before) | set(after):
-        if key not in COHORT and before.get(key) != after.get(key):
+        if key not in names and before.get(key) != after.get(key):
             raise ValueError(f'{key} image changed; no qualified overlap/drain contract')
     after.setdefault('agent-stream-gateway', after.get('backend'))
-    for key in COHORT:
+    for key in names:
         if not re.fullmatch(r'.+@sha256:[a-f0-9]{64}', str(after.get(key, ''))):
             raise ValueError(f'{key} must be present and pinned by digest')
-    return {key: after[key] for key in COHORT}
+    return {key: after[key] for key in names}
 
 
 def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proof, ops):
@@ -66,6 +80,9 @@ def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proo
         raise ValueError('Frozen runtime configuration changed; explicit maintenance reconciliation required')
     target = copy.deepcopy(stack['fleetBases'][stack['active']])
     for service, image in images.items():
+        if service not in target['services']:
+            # The serving base still uses the other engine service name.
+            raise ValueError(RENAME_NEEDS_MAINTENANCE)
         target['services'][service]['image'] = image
     metadata = directory / 'fleet-release.json'
     if runtime.journal_file.exists():
@@ -123,7 +140,9 @@ def configuration(stack, directory):
     config = compose_config(bases[active], stack, directory)
     for slot, base in bases.items():
         green = slot == 'backend-green'
-        for logical in COHORT:
+        names = cohort(base['services'])
+        engine = engine_service_in(base['services'])
+        for logical in names:
             if logical not in base['services']:
                 continue
             service = copy.deepcopy(base['services'][logical])
@@ -131,12 +150,20 @@ def configuration(stack, directory):
             service['container_name'] = name(service.get('container_name', logical), slot)
             service['profiles'] = [] if slot == active else ['rolling-inactive']
             service['ports'] = []
+            (service.get('networks') or {}).pop('edge', None)
             service['depends_on'] = {}
             if green and logical in GREEN_IP:
                 for network in service['networks'].values():
-                    network['ipv4_address'] = GREEN_IP[logical]
+                    if isinstance(network, dict) and 'ipv4_address' in network:
+                        network['ipv4_address'] = GREEN_IP[logical]
+            if green:
+                # Network aliases (the engine service's old host name) belong to the base
+                # generation only: a green copy must not answer them as well.
+                for network in (service.get('networks') or {}).values():
+                    if isinstance(network, dict):
+                        network.pop('aliases', None)
             environment = service.setdefault('environment', {})
-            local_names = ','.join(name(item, slot) for item in COHORT)
+            local_names = ','.join(name(item, slot) for item in names)
             for key in ('NO_PROXY', 'no_proxy'):
                 environment[key] = ','.join(filter(None, [environment.get(key) or environment.get('NO_PROXY'), local_names]))
             if logical in ('backend', 'worker'):
@@ -145,9 +172,13 @@ def configuration(stack, directory):
                                    PACKETSAFARI_AGENT_GATEWAY_HOST=name('agent-stream-gateway', slot),
                                    PACKETSAFARI_WORKER_BACKEND_STARTUP_URL=f'http://{name("backend", slot)}/api/v2/system/live')
                 environment['AI_AGENT_STREAM_GATEWAY_INTERNAL_URL'] = f'http://{name("agent-stream-gateway", slot)}:8091'
-            if logical == 'backend':
-                # The backend has no packet engine; its engine requests go to the gateway of its own generation.
-                environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name("packet-gateway", slot)}:8092'
+            if logical == 'backend' or (logical == 'worker' and engine == ENGINE_SERVICE):
+                # Neither has a packet engine (the worker only from the rename on): their engine
+                # requests go to the engine service of their own generation.
+                environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name(engine, slot)}:8092'
+            if logical == ENGINE_SERVICE:
+                # The standalone engine service checks capture access with the backend of its generation.
+                environment['PACKETSAFARI_CAPTURE_ACCESS_URL'] = f'http://{name("backend", slot)}:80'
             # Each runner owns a different Unix socket and private workspace tree.
             # The old generation retains both until all of its jobs have finished.
             for mount in service.get('volumes', []):
@@ -165,8 +196,10 @@ def configuration(stack, directory):
 
 def validate_shared(old, new):
     """No silent maintenance fallback for dependencies without an overlap contract."""
+    if engine_service_in(old['services']) != engine_service_in(new['services']):
+        raise ValueError(RENAME_NEEDS_MAINTENANCE)
     for service in set(old['services']) | set(new['services']):
-        if service in COHORT or service in ('init', 'storage-init'):
+        if service in COHORT or service in (LEGACY_ENGINE_SERVICE, 'init', 'storage-init'):
             continue
         if old['services'].get(service) != new['services'].get(service):
             raise ValueError(f'{service} changed and has no qualified overlap/drain contract; explicit maintenance required')
@@ -255,7 +288,8 @@ def recover_preparing(runtime):
     worker = name('worker', slot)
     if worker in configured and runtime.dc('ps', '-q', worker):
         raise RuntimeError('Candidate worker is running unexpectedly; retain its dependencies')
-    unused = [name(service, slot) for service in COHORT if service != 'worker' and name(service, slot) in configured]
+    unused = [name(service, slot) for service in cohort(journal['targetBase']['services'])
+              if service != 'worker' and name(service, slot) in configured]
     if unused:
         runtime.dc('stop', *unused)
     save(runtime.stack_file, journal['oldStack'])
@@ -296,7 +330,8 @@ def abort(runtime, timeout=None):
                 return recover_preparing(runtime)
             workload_drain.begin_worker(worker)  # Refuse unproven/failed workers.
             journal['candidateContainers'] = {s: runtime.container(name(s, journal['candidate']))
-                                               for s in COHORT if s in journal['targetBase']['services']}
+                                               for s in cohort(journal['targetBase']['services'])
+                                               if s in journal['targetBase']['services']}
             journal['candidateStarts'] = {s: proxy.inspect(c)['State']['StartedAt']
                                           for s, c in journal['candidateContainers'].items()}
         for service, container in journal['candidateContainers'].items():
@@ -322,8 +357,8 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         validate_shared(old_base, target_base)
         if 'frontend' in old_base['services']:
             raise ValueError('Frontend container overlap is not yet qualified; explicit maintenance required')
-        if not stack.get('gatewayPorts') and old_base['services']['packet-gateway'].get('ports'):
-            raise ValueError('Packet gateway public port must be transferred to the deployment proxy before fleet updates')
+        if not stack.get('gatewayPorts') and old_base['services'].get(engine_service_in(old_base['services']), {}).get('ports'):
+            raise ValueError('The engine service public port must be transferred to the deployment proxy before fleet updates')
         if set(read(runtime.directory / 'proxy/state.json').get('retiringWorkers', [])) & proxy.workers(stack['proxyName']):
             raise RuntimeError('Previous proxy connections are still draining')
         active = stack['active']
@@ -336,14 +371,17 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         journal = {'mode': 'fleet', 'phase': 'preparing', 'oldStack': stack, 'staged': staged,
                    'id': uuid.uuid4().hex, 'retiringSlot': active,
                    'candidate': candidate, 'oldWorker': worker, 'targetBase': target_base,
-                   'oldContainers': {s: runtime.container(name(s, active)) for s in COHORT if s in old_base['services']}}
+                   'oldContainers': {s: runtime.container(name(s, active)) for s in cohort(old_base['services'])
+                                     if s in old_base['services']}}
         journal['schemaPlan'] = schema
         if schema and schema['migrations']:
             journal['phase'] = 'migrating'
         journal['oldStarts'] = {s: proxy.inspect(c)['State']['StartedAt'] for s, c in journal['oldContainers'].items()}
         save(runtime.journal_file, journal)
     staged, candidate = journal['staged'], journal['candidate']
-    candidate_services = [name(s, candidate) for s in COHORT if s in target_base['services']]
+    target_cohort = [s for s in cohort(target_base['services']) if s in target_base['services']]
+    engine = engine_service_in(target_base['services'])
+    candidate_services = [name(s, candidate) for s in target_cohort]
     schema = journal.get('schemaPlan')
     if journal['phase'] == 'migrating':
         if runtime.schema(journal['oldContainers']['backend']) != schema['inputs'][0]:
@@ -379,7 +417,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
             runtime.dc('up', '-d', '--no-deps', '--pull', 'never', name('worker', candidate))
             proxy.docker('update', '--restart=' + target_base['services']['worker'].get('restart', 'always'),
                          runtime.container(name('worker', candidate)))
-            journal['candidateContainers'] = {s: runtime.container(name(s, candidate)) for s in COHORT if s in target_base['services']}
+            journal['candidateContainers'] = {s: runtime.container(name(s, candidate)) for s in target_cohort}
             journal['candidateStarts'] = {s: proxy.inspect(c)['State']['StartedAt'] for s, c in journal['candidateContainers'].items()}
             save(runtime.journal_file, journal)
         ready(runtime, candidate_services, timeout)
@@ -388,13 +426,13 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         save(runtime.journal_file, journal)
     if journal['phase'] == 'switching':
         receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], runtime.container(candidate),
-                               gateway=runtime.container(name('packet-gateway', candidate)), drain_timeout=0)
+                               gateway=runtime.container(name(engine, candidate)), drain_timeout=0)
         journal.update(phase='verifying', receipt=receipt)
         staged['active'] = candidate
         save(runtime.stack_file, staged)
         save(runtime.compose_file, configuration(staged, runtime.directory))
         save(runtime.journal_file, journal)
-        print('Generation update: API and packet gateway traffic switched; verifying before draining old jobs', file=sys.stderr, flush=True)
+        print('Generation update: API and engine service traffic switched; verifying before draining old jobs', file=sys.stderr, flush=True)
     if journal['phase'] == 'verifying':
         try:
             verify()
@@ -409,7 +447,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
             proxy.docker('update', '--restart=always', runtime.container(name('worker', original)))
             ready(runtime, [name('worker', original)], timeout)
         receipt = proxy.switch(runtime.directory / 'proxy', staged['proxyName'], journal['oldContainers']['backend'],
-                               gateway=journal['oldContainers']['packet-gateway'], drain_timeout=0)
+                               gateway=journal['oldContainers'][engine_service_in(journal['oldContainers'])], drain_timeout=0)
         staged['active'] = original
         journal.update(phase='draining', rollback=True, receipt=receipt, retiringSlot=candidate,
                        oldContainers=journal['candidateContainers'],

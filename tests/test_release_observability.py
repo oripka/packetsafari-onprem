@@ -88,12 +88,12 @@ class ReleaseObservabilityTest(unittest.TestCase):
             image = 'repo@sha256:' + 'a' * 64
             layout.release_manifest_path.write_text(json.dumps({
                 'version': '10.0.2', 'targetProfile': 'saas',
-                'images': {name: image for name in ('backend', 'worker', 'packet-gateway', 'deployment-proxy')}}))
+                'images': {name: image for name in ('backend', 'worker', 'packet-engine', 'deployment-proxy')}}))
             rolling = layout.state_dir / 'rolling'
             rolling.mkdir()
             (rolling / 'stack.json').write_text(json.dumps({
                 'fleetBases': {'backend': {'services': {
-                    name: {'container_name': name} for name in ('backend', 'worker', 'packet-gateway')}}},
+                    name: {'container_name': name} for name in ('backend', 'worker', 'packet-engine')}}},
                 'active': 'backend', 'proxyName': 'proxy'}))
             (rolling / 'proxy').mkdir()
             (rolling / 'proxy/state.json').write_text(json.dumps({

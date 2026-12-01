@@ -17,7 +17,7 @@ Recommended small-production baseline:
 - RAM: 16 GiB
 - Disk: 200 GiB root or data volume
 
-Large PCAP imports are CPU-bound during engine/index work and memory-sensitive during worker materialization. For frequent large captures, use 4-8 vCPU and 32 GiB RAM or larger, then run `packetsafari-ops tune --apply` after host resizing. If the host was resized but tuning was not reapplied, `packetsafari-ops status`, `update`, `upgrade`, and `tune` surface a stale-sizing warning with the saved and current host shape.
+Large PCAP imports are CPU-bound during engine/index work (in the engine service, `packet-engine`) and memory-sensitive during worker materialization. For frequent large captures, use 4-8 vCPU and 32 GiB RAM or larger, then run `packetsafari-ops tune --apply` after host resizing. If the host was resized but tuning was not reapplied, `packetsafari-ops status`, `update`, `upgrade`, and `tune` surface a stale-sizing warning with the saved and current host shape.
 
 Install required packages:
 
@@ -38,7 +38,8 @@ Expose only the ports needed for the deployment:
 - `8080/tcp` for backend health/API if accessed directly
 
 The frontend proxies browser WebSocket traffic from the same-origin `/sharkd`
-path to the internal packet gateway service. Do not expose `4448/tcp` publicly. Set
+path to the internal engine service (`packet-engine`; `packet-gateway` before the
+rename). Do not expose `4448/tcp` publicly. Set
 `NUXT_PUBLIC_SHARKD_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.

@@ -237,7 +237,7 @@ def test_ensure_journald_retention_config_writes_bounded_policy(tmp_path, monkey
 def test_docker_compose_stop_preserves_service_grace_periods(monkeypatch, tmp_path):
     layout = operations.runtime_layout(str(tmp_path), str(tmp_path))
     operations.ensure_runtime_dirs(layout)
-    layout.compose_file.write_text("services:\n  packet-gateway:\n", encoding="utf-8")
+    layout.compose_file.write_text("services:\n  packet-engine:\n", encoding="utf-8")
     calls: list[tuple[list[str], dict[str, object]]] = []
 
     def fake_run(command, **kwargs):
@@ -245,11 +245,11 @@ def test_docker_compose_stop_preserves_service_grace_periods(monkeypatch, tmp_pa
 
     monkeypatch.setattr(operations.subprocess, "run", fake_run)
 
-    operations.docker_compose_stop(layout, services=["packet-gateway"], timeout=120)
+    operations.docker_compose_stop(layout, services=["packet-engine"], timeout=120)
 
     assert len(calls) == 1
     command, kwargs = calls[0]
-    assert command[-2:] == ["stop", "packet-gateway"]
+    assert command[-2:] == ["stop", "packet-engine"]
     assert "-t" not in command
     assert kwargs == {"check": True, "timeout": 120, "cwd": None}
 
@@ -257,21 +257,21 @@ def test_docker_compose_stop_preserves_service_grace_periods(monkeypatch, tmp_pa
 def test_docker_compose_stop_kills_services_after_host_watchdog(monkeypatch, tmp_path):
     layout = operations.runtime_layout(str(tmp_path), str(tmp_path))
     operations.ensure_runtime_dirs(layout)
-    layout.compose_file.write_text("services:\n  packet-gateway:\n", encoding="utf-8")
+    layout.compose_file.write_text("services:\n  packet-engine:\n", encoding="utf-8")
     calls: list[tuple[list[str], dict[str, object]]] = []
 
     def fake_run(command, **kwargs):
         calls.append((list(command), dict(kwargs)))
-        if command[-2:] == ["stop", "packet-gateway"]:
+        if command[-2:] == ["stop", "packet-engine"]:
             raise operations.subprocess.TimeoutExpired(command, kwargs["timeout"])
 
     monkeypatch.setattr(operations.subprocess, "run", fake_run)
 
-    operations.docker_compose_stop(layout, services=["packet-gateway"], timeout=120)
+    operations.docker_compose_stop(layout, services=["packet-engine"], timeout=120)
 
     assert [command[-2:] for command, _ in calls] == [
-        ["stop", "packet-gateway"],
-        ["kill", "packet-gateway"],
+        ["stop", "packet-engine"],
+        ["kill", "packet-engine"],
     ]
     assert calls[1][1] == {"check": True, "cwd": None}
 
@@ -426,18 +426,14 @@ def test_services_with_changed_images_only_returns_changed_service_images():
         "images": {
             "frontend": "repo/frontend:1",
             "backend": "repo/backend:1",
-            "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:1",
-            "egress-dns": "repo/dns:1",
         }
     }
     target = {
         "images": {
             "frontend": "repo/frontend:1",
             "backend": "repo/backend:2",
-            "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:1",
-            "egress-dns": "repo/dns:1",
         }
     }
 
@@ -446,15 +442,13 @@ def test_services_with_changed_images_only_returns_changed_service_images():
     assert operations._services_with_changed_images(active, target) == ["backend", "worker", "agent-stream-gateway", "packet-gateway"]
 
 
-def test_services_with_changed_images_keeps_unchanged_gateway_and_firewall_out():
+def test_services_with_changed_images_keeps_unchanged_gateway_out():
     active = {
         "images": {
             "frontend": "repo/frontend:1",
             "backend": "repo/backend:1",
             "worker": "repo/worker:1",
-            "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:1",
-            "egress-dns": "repo/dns:1",
         }
     }
     target = {
@@ -462,9 +456,7 @@ def test_services_with_changed_images_keeps_unchanged_gateway_and_firewall_out()
             "frontend": "repo/frontend:2",
             "backend": "repo/backend:1",
             "worker": "repo/worker:1",
-            "egress-firewall": "repo/firewall:1",
             "egress-ironproxy": "repo/ironproxy:2",
-            "egress-dns": "repo/dns:1",
         }
     }
 

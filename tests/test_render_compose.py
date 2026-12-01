@@ -13,7 +13,7 @@ from scripts import render_compose
 def test_evidence_runner_is_pinned_isolated_and_rollback_compatible(tmp_path, with_runner):
     manifest = {"deploymentProfiles": {"saas": {"staticFrontend": True}}, "images": {
         key: f"repo/{key}@sha256:{'a' * 64}"
-        for key in ["backend", "worker", "egress-ironproxy", "egress-firewall"]
+        for key in ["backend", "worker", "egress-ironproxy"]
     }}
     if with_runner:
         manifest["images"]["agent-cli-runner"] = f"repo/runner@sha256:{'b' * 64}"
@@ -57,15 +57,11 @@ def _write_template(path):
     image: "{{ postgres_image }}"
   redis:
     image: "{{ redis_image }}"
-  packet-gateway:
-    image: "{{ worker_image }}"
-    {{ packet_gateway_network_exposure }}
-  egress-dns:
-    image: "{{ egress_dns_image }}"
+  {{ engine_service }}:
+    image: "{{ packet_engine_image }}"
+    {{ packet_engine_network_exposure }}
   egress-ironproxy:
     image: "{{ egress_ironproxy_image }}"
-  egress-firewall:
-    image: "{{ egress_firewall_image }}"
 """,
         encoding="utf-8",
     )
@@ -84,8 +80,6 @@ def test_saas_static_frontend_manifest_omits_frontend_service(tmp_path):
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
                     "egress-ironproxy": "repo/ironproxy:1",
-                    "egress-firewall": "repo/firewall:1",
-                    "egress-dns": "repo/dns:1",
                 },
             }
         ),
@@ -109,8 +103,8 @@ def test_saas_static_frontend_manifest_omits_frontend_service(tmp_path):
     rendered = output_path.read_text(encoding="utf-8")
     assert "  frontend:" not in rendered
     assert "repo/backend:1" in rendered
-    assert 'ports:\n      - "4448:8092"' in rendered
-    assert 'expose:\n      - "4448"' not in rendered
+    assert 'expose:\n      - "8092"' in rendered
+    assert "4448" not in rendered
 
 
 def test_onprem_manifest_still_requires_frontend_image(tmp_path):
@@ -125,8 +119,6 @@ def test_onprem_manifest_still_requires_frontend_image(tmp_path):
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
                     "egress-ironproxy": "repo/ironproxy:1",
-                    "egress-firewall": "repo/firewall:1",
-                    "egress-dns": "repo/dns:1",
                 }
             }
         ),
@@ -162,8 +154,6 @@ def test_rendered_onprem_compose_uses_journald_logging(tmp_path):
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
                     "egress-ironproxy": "repo/ironproxy:1",
-                    "egress-firewall": "repo/firewall:1",
-                    "egress-dns": "repo/dns:1",
                 }
             }
         ),
@@ -205,8 +195,6 @@ def test_onprem_backend_and_worker_share_persistent_codex_runtime(tmp_path):
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
                     "egress-ironproxy": "repo/ironproxy:1",
-                    "egress-firewall": "repo/firewall:1",
-                    "egress-dns": "repo/dns:1",
                 }
             }
         ),
@@ -251,7 +239,7 @@ def test_onprem_backend_and_worker_share_persistent_codex_runtime(tmp_path):
     ) in rendered
 
 
-def test_onprem_packet_gateway_runs_from_worker_image_with_storage(tmp_path):
+def test_onprem_engine_service_image_and_topology_follow_the_release(tmp_path):
     manifest_path = tmp_path / "manifest.json"
     output_path = tmp_path / "compose.yml"
     template_path = Path(__file__).resolve().parents[1] / "templates" / "docker-compose.onprem.yml.tpl"
@@ -263,8 +251,6 @@ def test_onprem_packet_gateway_runs_from_worker_image_with_storage(tmp_path):
                     "backend": "repo/backend:1",
                     "worker": "repo/worker:1",
                     "egress-ironproxy": "repo/ironproxy:1",
-                    "egress-firewall": "repo/firewall:1",
-                    "egress-dns": "repo/dns:1",
                 }
             }
         ),
@@ -307,3 +293,22 @@ def test_onprem_packet_gateway_runs_from_worker_image_with_storage(tmp_path):
     ) == 0
     gateway = output_path.read_text(encoding="utf-8").split("\n  packet-gateway:", 1)[1].split("\n  audit-forwarder:", 1)[0]
     assert 'image: "repo/packet-gateway:1"' in gateway
+
+    # From the rename on the release names a packet-engine image: the engine service runs
+    # standalone under its new name, keeps the old host name as an alias, and the worker forwards.
+    manifest["images"]["packet-engine"] = "repo/packet-engine:1"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert render_compose.main(
+        ["--manifest", str(manifest_path), "--template", str(template_path), "--output", str(output_path)]
+    ) == 0
+    rendered = output_path.read_text(encoding="utf-8")
+    assert "\n  packet-gateway:" not in rendered
+    engine = rendered.split("\n  packet-engine:", 1)[1].split("\n  audit-forwarder:", 1)[0]
+    worker = rendered.split("\n  worker:", 1)[1].split("\n  agent-cli-runner:", 1)[0]
+    assert 'image: "repo/packet-engine:1"' in engine
+    assert "container_name: packetsafari-packet-engine" in engine
+    assert 'PACKETSAFARI_GATEWAY_STANDALONE: "1"' in engine
+    assert "PACKETSAFARI_RUNTIME_POSTGRES_ENABLED" not in engine
+    assert "aliases:\n          - packet-gateway" in engine
+    assert 'PACKETSAFARI_ENGINE_REMOTE_URL: "http://packet-engine:8092"' in worker
+    assert "packet-engine:\n        condition: service_healthy" in worker

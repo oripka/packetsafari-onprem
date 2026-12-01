@@ -1336,22 +1336,24 @@ def _service_cpu_plan(vcpus: int, profile: str) -> dict[str, float]:
         redis = 1.0
         postgres = min(4.0, max(2.0, vcpus * 0.10))
         backend = min(6.0, max(1.5, vcpus * 0.15))
-        packet_gateway = min(24.0, max(4.0, vcpus * 0.55))
-        worker = min(24.0, max(4.0, vcpus * 0.75))
+        # The engine service runs every engine (indexing, IDS, Agent and browser requests); the
+        # worker is Python and I/O only: the two formulas are swapped since the engine moved.
+        packet_engine = min(24.0, max(4.0, vcpus * 0.75))
+        worker = min(24.0, max(4.0, vcpus * 0.55))
     elif profile == "medium":
         frontend = 0.5
         redis = 0.75
         postgres = 1.5
         backend = min(2.0, max(1.0, vcpus * 0.15))
-        packet_gateway = min(6.0, max(1.25, vcpus * 0.35))
-        worker = min(10.0, max(1.5, vcpus * 0.55))
+        packet_engine = min(10.0, max(1.5, vcpus * 0.55))
+        worker = min(6.0, max(1.25, vcpus * 0.35))
     else:
         frontend = 0.5
         redis = 0.5
         postgres = 1.0
         backend = min(1.25, max(0.75, vcpus * 0.18))
-        packet_gateway = min(1.5, max(1.0, vcpus * 0.20))
-        worker = min(2.0, max(1.0, vcpus * 0.25))
+        packet_engine = min(2.0, max(1.0, vcpus * 0.25))
+        worker = min(1.5, max(1.0, vcpus * 0.20))
 
     return {
         "frontend": _round_cpu(frontend),
@@ -1359,7 +1361,7 @@ def _service_cpu_plan(vcpus: int, profile: str) -> dict[str, float]:
         "worker": _round_cpu(worker),
         "redis": _round_cpu(redis),
         "postgres": _round_cpu(postgres),
-        "packet-gateway": _round_cpu(packet_gateway),
+        "packet-engine": _round_cpu(packet_engine),
         "audit-forwarder": 0.25,
     }
 
@@ -1377,7 +1379,7 @@ def _scale_memory_plan(memory_bytes: int, raw: dict[str, int]) -> dict[str, int]
         "worker": 1536 * MIB,
         "redis": 256 * MIB,
         "postgres": 1024 * MIB,
-        "packet-gateway": 1024 * MIB,
+        "packet-engine": 2048 * MIB,
         "audit-forwarder": 128 * MIB,
     }
     return {
@@ -1387,33 +1389,35 @@ def _scale_memory_plan(memory_bytes: int, raw: dict[str, int]) -> dict[str, int]
 
 
 def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
+    # The engine share moved from the worker to the engine service (owner, 30 Nov 2026): the
+    # worker no longer runs engines. Index concurrency is derived from the engine service's share.
     memory_bytes = max(4 * GIB, int(memory_bytes or 16 * GIB))
     max_by_profile = {
         "small": {
             "frontend": 1 * GIB,
             "backend": 3 * GIB,
-            "worker": 6 * GIB,
+            "worker": 4 * GIB,
             "redis": 1536 * MIB,
             "postgres": 3 * GIB,
-            "packet-gateway": 4 * GIB,
+            "packet-engine": 6 * GIB,
             "audit-forwarder": 512 * MIB,
         },
         "medium": {
             "frontend": 1536 * MIB,
             "backend": 6 * GIB,
-            "worker": 16 * GIB,
+            "worker": 8 * GIB,
             "redis": 3 * GIB,
             "postgres": 6 * GIB,
-            "packet-gateway": 10 * GIB,
+            "packet-engine": 18 * GIB,
             "audit-forwarder": 768 * MIB,
         },
         "large": {
             "frontend": 2 * GIB,
             "backend": 8 * GIB,
-            "worker": 56 * GIB,
+            "worker": 24 * GIB,
             "redis": 6 * GIB,
             "postgres": 10 * GIB,
-            "packet-gateway": 20 * GIB,
+            "packet-engine": 48 * GIB,
             "audit-forwarder": 1 * GIB,
         },
     }[profile]
@@ -1421,30 +1425,30 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
         weights = {
             "frontend": 0.03,
             "backend": 0.08,
-            "worker": 0.60,
+            "worker": 0.30,
             "redis": 0.04,
             "postgres": 0.08,
-            "packet-gateway": 0.18,
+            "packet-engine": 0.48,
             "audit-forwarder": 0.02,
         }
     elif profile == "medium":
         weights = {
             "frontend": 0.03,
             "backend": 0.10,
-            "worker": 0.42,
+            "worker": 0.22,
             "redis": 0.05,
             "postgres": 0.10,
-            "packet-gateway": 0.18,
+            "packet-engine": 0.38,
             "audit-forwarder": 0.02,
         }
     else:
         weights = {
             "frontend": 0.03,
             "backend": 0.12,
-            "worker": 0.30,
+            "worker": 0.18,
             "redis": 0.06,
             "postgres": 0.12,
-            "packet-gateway": 0.20,
+            "packet-engine": 0.32,
             "audit-forwarder": 0.02,
         }
     raw = {
@@ -1453,7 +1457,7 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
         "worker": min(max_by_profile["worker"], max(3 * GIB, int(memory_bytes * weights["worker"]))),
         "redis": min(max_by_profile["redis"], max(512 * MIB, int(memory_bytes * weights["redis"]))),
         "postgres": min(max_by_profile["postgres"], max(2 * GIB, int(memory_bytes * weights["postgres"]))),
-        "packet-gateway": min(max_by_profile["packet-gateway"], max(2 * GIB, int(memory_bytes * weights["packet-gateway"]))),
+        "packet-engine": min(max_by_profile["packet-engine"], max(2 * GIB, int(memory_bytes * weights["packet-engine"]))),
         "audit-forwarder": min(
             max_by_profile["audit-forwarder"],
             max(256 * MIB, int(memory_bytes * weights["audit-forwarder"])),
@@ -1462,19 +1466,20 @@ def _service_memory_plan(memory_bytes: int, profile: str) -> dict[str, int]:
     return _scale_memory_plan(memory_bytes, raw)
 
 
-def _index_worker_memory_reserve_mib(worker_memory_mib: int) -> int:
-    if worker_memory_mib <= 4096:
+def _index_memory_reserve_mib(engine_memory_mib: int) -> int:
+    # Index work runs on the engine service's engines: reserve and per-task memory come from its share.
+    if engine_memory_mib <= 4096:
         return 1024
-    if worker_memory_mib <= 12288:
+    if engine_memory_mib <= 12288:
         return 2048
     return 4096
 
 
-def _index_memory_per_task_mib(*, worker_memory_bytes: int, profile: str) -> int:
+def _index_memory_per_task_mib(*, engine_memory_bytes: int, profile: str) -> int:
     profile_default = {"small": 3072, "medium": 2048, "large": 1536}[profile]
-    worker_memory_mib = max(1, int(int(worker_memory_bytes) / MIB))
-    reserve_mib = _index_worker_memory_reserve_mib(worker_memory_mib)
-    usable_mib = max(512, worker_memory_mib - reserve_mib)
+    engine_memory_mib = max(1, int(int(engine_memory_bytes) / MIB))
+    reserve_mib = _index_memory_reserve_mib(engine_memory_mib)
+    usable_mib = max(512, engine_memory_mib - reserve_mib)
     return max(512, min(int(profile_default), int(usable_mib)))
 
 
@@ -1491,7 +1496,7 @@ def _build_sizing_plan(layout: RuntimeLayout, requested_profile: str) -> dict[st
             "memoryBytes": int(memory_plan[service]),
             "memoryLimited": False,
         }
-        for service in ("frontend", "backend", "worker", "postgres", "redis", "packet-gateway", "audit-forwarder")
+        for service in ("frontend", "backend", "worker", "postgres", "redis", "packet-engine", "audit-forwarder")
     }
 
     aichat_concurrency = {"small": 2, "medium": 2, "large": 3}[effective_profile]
@@ -1501,13 +1506,15 @@ def _build_sizing_plan(layout: RuntimeLayout, requested_profile: str) -> dict[st
         "large": max(6, min(12, vcpus // 2)),
     }[effective_profile]
     engine_session_lru_size = {"small": 4, "medium": 10, "large": 16}[effective_profile]
-    gateway_engine_processes = {"small": 4, "medium": 8, "large": 16}[effective_profile]
+    # Engine processes of the engine service: index tasks (up to PACKETSAFARI_CELERY_INDEX_CONCURRENCY_MAX)
+    # all queue on its pool, plus browser sessions.
+    gateway_engine_processes = {"small": 4, "medium": 12, "large": 24}[effective_profile]
     rule_shard_workers = {"small": 1, "medium": 2, "large": 4}[effective_profile]
     index_cpu_fraction = {"small": "0.60", "medium": "0.70", "large": "0.85"}[effective_profile]
-    worker_memory_mib = max(1, int(int(services["worker"]["memoryBytes"]) / MIB))
-    index_memory_reserve_mib = _index_worker_memory_reserve_mib(worker_memory_mib)
+    engine_memory_mib = max(1, int(int(services["packet-engine"]["memoryBytes"]) / MIB))
+    index_memory_reserve_mib = _index_memory_reserve_mib(engine_memory_mib)
     index_memory_per_task_mib = _index_memory_per_task_mib(
-        worker_memory_bytes=int(services["worker"]["memoryBytes"]),
+        engine_memory_bytes=int(services["packet-engine"]["memoryBytes"]),
         profile=effective_profile,
     )
     backend_mem_mib = max(768, int(int(services["backend"]["memoryBytes"]) / MIB))
@@ -1579,11 +1586,28 @@ def _sizing_redis_command(layout: RuntimeLayout) -> str:
 
 
 def _render_sizing_compose(layout: RuntimeLayout, plan: dict[str, object]) -> str:
+    from .compose_defaults import ENGINE_SERVICE, LEGACY_ENGINE_SERVICE, engine_service_in
+
     services = plan.get("services") if isinstance(plan.get("services"), dict) else {}
     env = plan.get("env") if isinstance(plan.get("env"), dict) else {}
-    include_frontend = "frontend" in _rendered_compose_services(layout)
+    rendered_services = _rendered_compose_services(layout)
+    if not rendered_services and layout.compose_file.exists():
+        # A host with generation updates serves a JSON Compose file (rolling_update.Runtime.render).
+        try:
+            rendered = json.loads(layout.compose_file.read_text(encoding="utf-8"))
+            rendered_services = set(rendered.get("services") or {}) if isinstance(rendered, dict) else set()
+        except (OSError, ValueError):
+            rendered_services = set()
+    include_frontend = "frontend" in rendered_services
+    # The overlay must name the engine service as the base Compose file does (packet-gateway
+    # before the rename): a block for a service the base lacks is an incomplete service.
+    # render_compose() rewrites this overlay after each base render.
+    engine_service = engine_service_in(rendered_services)
 
     def service_value(name: str, key: str) -> str:
+        if name in (ENGINE_SERVICE, LEGACY_ENGINE_SERVICE):
+            # Plans written before the rename keep the engine share under its old name.
+            name = next((item for item in (ENGINE_SERVICE, LEGACY_ENGINE_SERVICE) if isinstance(services.get(item), dict)), name)
         service = services.get(name) if isinstance(services.get(name), dict) else {}
         return str(service.get(key) or "")
 
@@ -1734,7 +1758,7 @@ def _render_sizing_compose(layout: RuntimeLayout, plan: dict[str, object]) -> st
         *service_block("postgres", env_file=True, extra=postgres_command),
         *service_block("redis", env_file=True, extra=redis_command),
         *service_block(
-            "packet-gateway",
+            engine_service,
             env_file=True,
             extra=[
                 "    environment:",
@@ -2041,6 +2065,7 @@ def render_compose(layout: RuntimeLayout, manifest_path: Path, *, source_root: P
     _apply_profile_egress_overlay(layout, root, profile=profile)
     for purpose in ("intelligence", "ai", "identity"):
         _sync_intelligence_egress_config(layout, purpose=purpose)
+    _sync_acme_egress_config(layout)
     _run_script(
         root,
         "render_compose.py",
@@ -2065,12 +2090,28 @@ def render_compose(layout: RuntimeLayout, manifest_path: Path, *, source_root: P
             str(layout.compose_file),
         ],
     )
+    _rewrite_sizing_overlay(layout)
     ironproxy_config_after = (
         layout.production_ironproxy_config_path.read_bytes()
         if layout.production_ironproxy_config_path.exists()
         else None
     )
     return {"ironProxyConfigChanged": ironproxy_config_before != ironproxy_config_after}
+
+
+def _rewrite_sizing_overlay(layout: RuntimeLayout) -> None:
+    """Re-render the managed sizing overlay from its saved plan against the base just rendered.
+
+    The overlay names base services; a release that renames one (the engine service,
+    packet-gateway -> packet-engine) or drops the frontend would otherwise leave the
+    overlay describing a service the base no longer has.
+    """
+    if not layout.compose_sizing_file.exists():
+        return
+    plan = _read_json(layout.sizing_state_path, {})
+    if not isinstance(plan, dict) or not isinstance(plan.get("services"), dict):
+        return
+    layout.compose_sizing_file.write_text(_render_sizing_compose(layout, plan), encoding="utf-8")
 
 
 def render_logging_config(layout: RuntimeLayout, *, source_root: Path | None = None) -> None:
@@ -2835,6 +2876,44 @@ def _sync_intelligence_egress_config(layout: RuntimeLayout, *, purpose: str = "i
         "approvedHosts": registry["approved_hosts"],
         "egressMode": "unrestricted" if unrestricted else "allowlist",
     }
+
+
+ACME_DEFAULT_DIRECTORY = "https://acme-v02.api.letsencrypt.org/directory"
+
+
+def acme_egress_host(runtime_env: dict[str, str]) -> str:
+    if str(runtime_env.get("PACKETSAFARI_TLS_MODE") or "").strip().lower() != "acme":
+        return ""
+    directory = str(runtime_env.get("PACKETSAFARI_TLS_ACME_DIRECTORY") or "").strip() or ACME_DEFAULT_DIRECTORY
+    return str(urllib.parse.urlparse(directory).hostname or "").strip().lower()
+
+
+def _sync_acme_egress_config(layout: RuntimeLayout) -> str:
+    allowlist_path = layout.production_egress_allowlist_path
+    if not allowlist_path.exists():
+        return ""
+    allowlist = _read_json(allowlist_path, {"destinations": [], "version": 1})
+    if not isinstance(allowlist, dict):
+        raise RuntimeError(f"Egress allowlist is not an object: {allowlist_path}")
+    destinations = [
+        item for item in (allowlist.get("destinations") if isinstance(allowlist.get("destinations"), list) else [])
+        if not (isinstance(item, dict) and str(item.get("managed_by") or "") == "packetsafari-egress-acme")
+    ]
+    host = acme_egress_host(parse_env_file(layout.runtime_env_path))
+    if host:
+        destinations.append({
+            "classification": "feature-optional",
+            "host": host,
+            "managed_by": "packetsafari-egress-acme",
+            "notes": "ACME certificate authority for TLS in the frontend container (packetsafari-ops tls enable --mode acme).",
+            "owners": ["frontend"],
+            "port": 443,
+            "purpose": "TLS certificates",
+        })
+    allowlist["destinations"] = destinations
+    _write_json(allowlist_path, allowlist)
+    _sync_intelligence_egress_config(layout, purpose="intelligence")
+    return host
 
 
 def _restart_ironproxy_if_running(layout: RuntimeLayout) -> bool:
@@ -3816,8 +3895,99 @@ def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = Non
         command.extend(["--pull", pull_policy])
     if services:
         command.extend(services)
+    if not services or any(service in ("packet-engine", "packet-gateway") for service in services):
+        retire_stale_engine_containers(layout)
+    retire_egress_helpers(layout)
     ensure_journald_retention_config()
     subprocess.run(command, check=True)
+
+
+RETIRED_EGRESS_SERVICES = ("egress-dns", "egress-firewall")
+RETIRED_EGRESS_CHAIN = "PACKETSAFARI_EGRESS_ENFORCE"
+
+
+def _app_network_needs_recreate(layout: RuntimeLayout) -> bool:
+    result = subprocess.run([*_compose_base_command(layout), "config", "--format", "json"],
+                            check=False, capture_output=True, text=True)
+    if getattr(result, "returncode", 1) != 0:
+        return False
+    try:
+        network = (json.loads(result.stdout).get("networks") or {}).get("packetsafari") or {}
+    except (TypeError, ValueError):
+        return False
+    if not network.get("internal") or not network.get("name"):
+        return False
+    probe = subprocess.run(["docker", "network", "inspect", "--format", "{{.Internal}}", str(network["name"])],
+                           check=False, capture_output=True, text=True)
+    return getattr(probe, "returncode", 1) == 0 and str(getattr(probe, "stdout", "")).strip() == "false"
+
+
+def retire_egress_helpers(layout: RuntimeLayout) -> list[str]:
+    if layout.kind == "local-data-root":
+        return []
+    if any(service in _rendered_compose_services(layout) for service in RETIRED_EGRESS_SERVICES):
+        return []
+    retired: list[str] = []
+    for service in RETIRED_EGRESS_SERVICES:
+        container = f"packetsafari-{service}"
+        probe = subprocess.run(
+            ["docker", "container", "inspect", "--format", '{{ index .Config.Labels "com.docker.compose.service" }}', container],
+            check=False, capture_output=True, text=True,
+        )
+        if getattr(probe, "returncode", 1) != 0 or str(getattr(probe, "stdout", "")).strip() != service:
+            continue
+        subprocess.run(["docker", "rm", "-f", container], check=True, stdout=subprocess.DEVNULL)
+        retired.append(container)
+    if shutil.which("iptables") and subprocess.run(["iptables", "-n", "-L", RETIRED_EGRESS_CHAIN], check=False,
+                                                   capture_output=True).returncode == 0:
+        for _ in range(8):
+            if subprocess.run(["iptables", "-D", "DOCKER-USER", "-j", RETIRED_EGRESS_CHAIN], check=False,
+                              capture_output=True).returncode != 0:
+                break
+        subprocess.run(["iptables", "-F", RETIRED_EGRESS_CHAIN], check=False, capture_output=True)
+        subprocess.run(["iptables", "-X", RETIRED_EGRESS_CHAIN], check=False, capture_output=True)
+        retired.append(f"iptables chain {RETIRED_EGRESS_CHAIN}")
+    if _app_network_needs_recreate(layout):
+        subprocess.run([*_compose_base_command(layout), "down", "--remove-orphans"], check=True)
+        retired.append("network packetsafari (recreated as internal)")
+    if retired:
+        print(f"PacketSafari: network isolation replaces the egress DNS and firewall helpers; removed {', '.join(retired)}.",
+              file=sys.stderr)
+    return retired
+
+
+def retire_stale_engine_containers(layout: RuntimeLayout) -> list[str]:
+    """Stop and remove engine service containers under the name the rendered Compose file no longer uses.
+
+    The rename packet-gateway -> packet-engine (and a rollback across it) changes the service
+    and container name but keeps the static address (172.20.0.23, green 172.20.0.31). Compose
+    does not touch a container of a service its file no longer declares, so the old one would
+    keep the address and the new service could not start. Only containers Compose created for
+    that service are removed; they hold no state (the storage volume stays).
+    """
+    from .compose_defaults import ENGINE_SERVICES
+
+    if layout.kind == "local-data-root":
+        return []
+    present = [service for service in ENGINE_SERVICES if service in _rendered_compose_services(layout)]
+    if len(present) != 1:
+        return []
+    stale = next(service for service in ENGINE_SERVICES if service != present[0])
+    removed: list[str] = []
+    for service in (stale, f"{stale}-green"):
+        container = f"packetsafari-{service}"
+        probe = subprocess.run(
+            ["docker", "container", "inspect", "--format", '{{ index .Config.Labels "com.docker.compose.service" }}', container],
+            check=False, capture_output=True, text=True,
+        )
+        if getattr(probe, "returncode", 1) != 0 or str(getattr(probe, "stdout", "")).strip() != service:
+            continue
+        subprocess.run(["docker", "stop", "--time", "15", container], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "rm", container], check=True, stdout=subprocess.DEVNULL)
+        removed.append(container)
+    if removed:
+        print(f"PacketSafari: removed {', '.join(removed)}; the engine service now runs as {present[0]}.", file=sys.stderr)
+    return removed
 
 
 def docker_compose_pull(layout: RuntimeLayout) -> None:
@@ -4044,7 +4214,7 @@ def write_runtime_env(
     mfa_secret_key = secrets.token_urlsafe(64)
     organization_secret_key = secrets.token_urlsafe(64)
     agent_stream_ticket_secret = secrets.token_urlsafe(64)
-    packet_gateway_token_secret = secrets.token_urlsafe(64)
+    packet_engine_token_secret = secrets.token_urlsafe(64)
     lines = [
         "# Managed by PacketSafari on-prem Python operations.",
         "# Finalize onboarding writes the managed runtime env, then the first admin is created manually from inside the backend container.",
@@ -4091,8 +4261,8 @@ def write_runtime_env(
         f"AI_AGENT_STREAM_TICKET_SECRET={quote_env_value(agent_stream_ticket_secret)}",
         'AI_AGENT_STREAM_GATEWAY_INTERNAL_URL="http://agent-stream-gateway:8091"',
         'AI_AGENT_STREAM_TICKET_TTL_SECONDS="30"',
-        f"PACKETSAFARI_CAPTURE_SHARKD_JWT_SECRET={quote_env_value(packet_gateway_token_secret)}",
-        f"SHARKD_JWT_SECRET={quote_env_value(packet_gateway_token_secret)}",
+        f"PACKETSAFARI_CAPTURE_SHARKD_JWT_SECRET={quote_env_value(packet_engine_token_secret)}",
+        f"SHARKD_JWT_SECRET={quote_env_value(packet_engine_token_secret)}",
     ]
     for key, value in logging_values.items():
         lines.append(f"{key}={quote_env_value(value)}")
@@ -4910,7 +5080,14 @@ def status(layout: RuntimeLayout) -> dict:
         "backupDir": str(layout.backup_dir),
         "storageMaintenance": storage_maintenance_health(layout),
         "backups": [path.name for path in sorted(layout.backup_dir.glob("*"), reverse=True) if path.is_dir()][:10],
+        "offsiteBackup": _offsite_backup_health(layout),
     }
+
+
+def _offsite_backup_health(layout: RuntimeLayout) -> dict[str, object]:
+    from . import offsite_backup
+
+    return offsite_backup.health(layout)
 
 
 def storage_maintenance_health(layout: RuntimeLayout) -> dict[str, object]:
@@ -5223,36 +5400,35 @@ UPGRADE_RECREATED_IMAGE_SERVICES = [
     "worker",
     "agent-cli-runner",
     "agent-stream-gateway",
+    # The engine service; "packet-gateway" in releases before the rename.
+    "packet-engine",
     "packet-gateway",
-    "egress-firewall",
     "egress-ironproxy",
-    "egress-dns",
 ]
 
 # PostgreSQL/Redis stay up for backup; every app reader/writer is quiesced.
+# Compose stop skips the engine service name the rendered file does not have.
 BACKUP_QUIESCED_SERVICES = [
-    "frontend", "backend", "worker", "packet-gateway", "agent-cli-runner",
-    "agent-stream-gateway", "egress-firewall", "egress-ironproxy", "egress-dns",
+    "frontend", "backend", "worker", "packet-engine", "packet-gateway", "agent-cli-runner",
+    "agent-stream-gateway", "egress-ironproxy",
 ]
 
 
 def _manifest_service_image_refs(manifest: dict) -> dict[str, str]:
+    from .compose_defaults import engine_release
+
     images = _manifest_images(manifest)
     backend_image = image_ref(images, "backend")
+    # The engine service under the name the release renders it with (packet-gateway before the rename).
+    engine_service, engine_image = engine_release(manifest if isinstance(manifest, dict) else {}, strict=False)
     return {
         "frontend": image_ref(images, "frontend"),
         "backend": backend_image,
         "worker": image_ref(images, "worker", backend_image),
         "agent-cli-runner": image_ref(images, "agent-cli-runner"),
         "agent-stream-gateway": image_ref(images, "agent-stream-gateway", backend_image),
-        "packet-gateway": image_ref(images, "packet-gateway", image_ref(images, "worker", backend_image)),
-        "egress-firewall": image_ref(images, "egress-firewall"),
+        engine_service: engine_image,
         "egress-ironproxy": image_ref(images, "egress-ironproxy"),
-        "egress-dns": image_ref(
-            images,
-            "egress-dns",
-            "coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
-        ),
     }
 
 
@@ -5911,9 +6087,7 @@ def prepare_offline_bundle(
                 "worker",
                 "redis",
                 "postgres",
-                "egress-dns",
                 "egress-ironproxy",
-                "egress-firewall",
             )
             if service in images or service != "worker"
         ]
@@ -5990,21 +6164,26 @@ def run_target_migrations(layout: RuntimeLayout) -> None:
     )
 
 
-def wait_for_health(*, url: str = "http://127.0.0.1:8080/api/v2/health", timeout_seconds: int = 180) -> None:
+LOCAL_HEALTH_URLS = ("http://127.0.0.1:3000/api/v2/health", "http://127.0.0.1:8080/api/v2/health")
+
+
+def wait_for_health(*, url: str | None = None, timeout_seconds: int = 180) -> None:
+    urls = [url] if url else list(LOCAL_HEALTH_URLS)
     deadline = time.time() + timeout_seconds
     last_error = ""
     while time.time() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as response:
-                if 200 <= response.status < 300:
-                    return
-                last_error = f"HTTP {response.status}"
-        except urllib.error.HTTPError as exc:
-            last_error = f"HTTP {exc.code}"
-        except Exception as exc:
-            last_error = str(exc)
+        for candidate in urls:
+            try:
+                with urllib.request.urlopen(candidate, timeout=5) as response:
+                    if 200 <= response.status < 300:
+                        return
+                    last_error = f"{candidate}: HTTP {response.status}"
+            except urllib.error.HTTPError as exc:
+                last_error = f"{candidate}: HTTP {exc.code}"
+            except Exception as exc:
+                last_error = f"{candidate}: {exc}"
         time.sleep(5)
-    raise RuntimeError(f"Health check failed at {url}: {last_error}")
+    raise RuntimeError(f"Health check failed: {last_error}")
 
 
 def _agent_stream_gateway_probe(layout: RuntimeLayout) -> dict[str, object]:
@@ -6219,8 +6398,10 @@ def validate_rendered_security_consumer(layout: RuntimeLayout) -> None:
         raise RuntimeError("Rendered target worker does not declare a Celery consumer for the security queue")
 
 
-def _packet_gateway_probe(layout: RuntimeLayout) -> dict[str, object]:
-    """The browser packet gateway answers /healthz once its engine runtime is ready."""
+def _packet_engine_probe(layout: RuntimeLayout) -> dict[str, object]:
+    """The engine service answers /healthz once its engine runtime is ready."""
+    from .compose_defaults import engine_service_in
+
     if not layout.compose_file.exists():
         return {"ok": False, "error": "compose_file_missing"}
     probe = """
@@ -6235,7 +6416,22 @@ except Exception as exc:
     print(json.dumps({"ok": False, "error": str(exc)}))
     raise
 """
-    command = [*_compose_base_command(layout), "exec", "-T", active_runtime_service(layout, "packet-gateway"), "python3", "-c", probe]
+    # packet-gateway until the first update to a release with the renamed engine service.
+    engine_service = engine_service_in(_rendered_compose_services(layout))
+    container = active_runtime_service(layout, engine_service)
+    if '"gateway", "--health"' in layout.compose_file.read_text(encoding="utf-8"):
+        # The Rust engine service image has no Python: its own health mode does the same GET.
+        command = [*_compose_base_command(layout), "exec", "-T", container, "/usr/local/bin/packet-engine", "gateway", "--health"]
+        try:
+            result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "probe_timeout"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        if result.returncode != 0:
+            return {"ok": False, "error": result.stderr.strip() or "packet_engine_health_failed"}
+        return {"ok": True, "status": 200}
+    command = [*_compose_base_command(layout), "exec", "-T", container, "python3", "-c", probe]
     try:
         result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -6252,8 +6448,8 @@ except Exception as exc:
         except Exception:
             payload = {}
     if result.returncode != 0:
-        return {"ok": False, "error": str(payload.get("error") or result.stderr.strip() or "packet_gateway_health_failed")}
-    return payload or {"ok": False, "error": "packet_gateway_health_missing_result"}
+        return {"ok": False, "error": str(payload.get("error") or result.stderr.strip() or "packet_engine_health_failed")}
+    return payload or {"ok": False, "error": "packet_engine_health_missing_result"}
 def _backend_intelligence_probe(layout: RuntimeLayout) -> dict[str, object]:
     if not layout.compose_file.exists():
         return {"ok": False, "error": "compose_file_missing"}
@@ -6354,7 +6550,7 @@ def _backend_python_probe(layout: RuntimeLayout, probe: str, *, timeout: int = 4
 
 def _airgapped_isolation_probe(layout: RuntimeLayout) -> dict[str, object]:
     """Prove, from inside the backend container, that public destinations are unreachable
-    both directly (firewall) and through the egress proxy (allowlist)."""
+    both directly (network isolation) and through the egress proxy (allowlist)."""
     probe = """
 import json, os, socket, urllib.request
 out = {"direct": "unknown", "proxy": "unknown"}
@@ -6457,6 +6653,12 @@ def doctor_deployment(args) -> dict:
         warning=not bool(host_requirements.get("ok")),
     )
 
+    offsite_backup = _offsite_backup_health(layout)
+    if offsite_backup.get("configured"):
+        # A stale backup must be visible but must not block an upgrade or a
+        # health gate: the upgrade has its own backup policy.
+        add_check("offsite_backup", True, **{key: value for key, value in offsite_backup.items() if key != "configured"})
+
     if profile == "onprem":
         # Visible, never blocking: a certificate problem must not stop the upgrade that may be needed to fix it.
         # `packetsafari-ops tls status` is the command that fails on an unusable certificate.
@@ -6521,6 +6723,13 @@ def doctor_deployment(args) -> dict:
     compose = _compose_service_status(layout)
     add_check("compose_services", bool(compose.get("ok")), **compose)
 
+    if layout.kind != "local-data-root" and layout.compose_file.exists():
+        stale_network = _app_network_needs_recreate(layout)
+        stale_helpers = sorted(service for service in RETIRED_EGRESS_SERVICES if service in _rendered_compose_services(layout))
+        add_check("network_isolation", not stale_network and not stale_helpers, staleAppNetwork=stale_network,
+                  retiredHelpersRendered=stale_helpers,
+                  message="App containers have no route out; only egress-ironproxy reaches outside networks.")
+
     maintenance = storage_maintenance_health(layout)
     add_check(
         "storage_maintenance",
@@ -6537,8 +6746,8 @@ def doctor_deployment(args) -> dict:
     gateway = _agent_stream_gateway_probe(layout)
     add_check("agent_stream_gateway", bool(gateway.get("ok")), **gateway)
 
-    packet_gateway = _packet_gateway_probe(layout)
-    add_check("packet_gateway", bool(packet_gateway.get("ok")), **packet_gateway)
+    packet_engine = _packet_engine_probe(layout)
+    add_check("packet_engine", bool(packet_engine.get("ok")), **packet_engine)
 
     intelligence = _backend_intelligence_probe(layout)
     add_check("intelligence_updates", bool(intelligence.get("ok")), **intelligence)
@@ -6594,7 +6803,7 @@ def verify_deployment(args) -> dict:
         active = stack['active']
         base_services = stack['fleetBases'][active]['services']
         names = {service: fleet_update.name(base_services[service].get('container_name', service), active)
-                 for service in ('backend', 'worker', 'packet-gateway')}
+                 for service in ('backend', 'worker', fleet_update.engine_service_in(base_services))}
         names['deployment-proxy'] = stack['proxyName']
         for service, container in names.items():
             expected_image = (_manifest_service_image_refs(manifest).get(service)
@@ -6934,6 +7143,9 @@ def upgrade_release(args) -> dict:
                         status="upgrading",
                         message=f"No running service images changed; leaving app services up and {backup_message}.",
                     )
+                # The first update across the engine service rename: the old container is no longer in
+                # the rendered file, so the stop above cannot reach it. Retire it before the backup.
+                retire_stale_engine_containers(layout)
             else:
                 write_helper_status(layout, status="upgrading", message=f"No active Compose file found; treating this as a fresh deployment and {backup_message}.")
             if backup_mode == "inline":

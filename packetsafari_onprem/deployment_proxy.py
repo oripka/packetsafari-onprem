@@ -36,7 +36,7 @@ def atomic_write(path: Path, text: str) -> None:
 
 def ingress_policy(value=None):
     value = {'mode': 'direct', 'trustedCidrs': []} if value is None else value
-    if not isinstance(value, dict) or set(value) - {'mode', 'trustedCidrs', 'viewerHttpsOnly'}:
+    if not isinstance(value, dict) or set(value) - {'mode', 'trustedCidrs', 'viewerHttpsOnly', 'blockedClients'}:
         raise ValueError('Invalid ingress policy fields')
     mode = value.get('mode')
     cidrs = value.get('trustedCidrs', [])
@@ -49,8 +49,18 @@ def ingress_policy(value=None):
         raise ValueError('Only forwarded ingress modes require trusted CIDRs')
     if mode == 'cloudfront-https' and value.get('viewerHttpsOnly') is not True:
         raise ValueError('CloudFront mode requires a verified HTTPS-only or redirect-to-HTTPS viewer policy')
-    return {'mode': mode, 'trustedCidrs': [str(net) for net in networks],
-            'viewerHttpsOnly': value.get('viewerHttpsOnly', False)}
+    blocked = value.get('blockedClients', [])
+    if not isinstance(blocked, list) or not all(isinstance(item, str) for item in blocked):
+        raise ValueError('blockedClients must be a list of addresses or CIDRs')
+    blocked_networks = [ipaddress.ip_network(item, strict=False) for item in blocked]
+    if any(net.prefixlen == 0 for net in blocked_networks):
+        raise ValueError('blockedClients must never contain a default route')
+    result = {'mode': mode, 'trustedCidrs': [str(net) for net in networks],
+              'viewerHttpsOnly': value.get('viewerHttpsOnly', False)}
+    # Only present when used, so a stored policy without it still compares equal.
+    if blocked_networks:
+        result['blockedClients'] = [str(net) for net in blocked_networks]
+    return result
 
 
 def ingress_configuration(policy):
@@ -63,9 +73,11 @@ def ingress_configuration(policy):
     }'''
     else:
         scheme = 'map $trusted_ingress $ingress_scheme { default $scheme; 1 https; }'
+    # Evaluated on the client address after real_ip, in every server of the proxy.
+    denied = ''.join(f'\n    deny {cidr};' for cidr in policy.get('blockedClients', []))
     return f'''{realip}
     real_ip_header X-Forwarded-For;
-    real_ip_recursive off;
+    real_ip_recursive off;{denied}
     geo $realip_remote_addr $trusted_ingress {{ default 0;
 {trusted}
     }}

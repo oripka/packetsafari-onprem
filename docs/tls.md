@@ -50,7 +50,6 @@ Always, for a TLS install:
 PACKETSAFARI_TLS_HTTP_PUBLISH=80
 PACKETSAFARI_TLS_HTTPS_PUBLISH=443
 PACKETSAFARI_FRONTEND_PUBLISH=127.0.0.1:3000
-PACKETSAFARI_BACKEND_PUBLISH=127.0.0.1:8080
 APP_BASE_URL=https://<host name>
 PACKETSAFARI_PUBLIC_BASE_URL=https://<host name>
 PACKETSAFARI_AUTH_COOKIE_SECURE=true
@@ -86,6 +85,27 @@ PACKETSAFARI_TLS_ACME_CA_FILE=/etc/packetsafari/tls/acme-ca.pem
 ```
 
 and put the authority's root certificate into `<runtime root>/configuration/tls/acme-ca.pem`.
+
+### ACME goes through the egress proxy (opt-in)
+
+App containers have no route out (network isolation, no NAT); only `egress-ironproxy` reaches outside
+networks. ACME is off by default, so air-gapped installs keep certificate files or an internal CA. With
+`--mode acme`, `packetsafari-ops`:
+
+- allowlists the certificate authority's host in `egress-ironproxy` (the host of `PACKETSAFARI_TLS_ACME_DIRECTORY`,
+  default `acme-v02.api.letsencrypt.org`), as an `egress-allowlist.production.yaml` entry managed by
+  `packetsafari-egress-acme`;
+- renders the frontend on the `egressclients` network with `HTTPS_PROXY=http://egress-ironproxy:10000` and the
+  proxy CA at `/etc/packetsafari/egress-proxy/ca.crt` (`PACKETSAFARI_TLS_ACME_PROXY_CA_FILE`), then restarts
+  `egress-ironproxy` and the frontend.
+
+`tls disable` or `--mode files` removes the allowlist entry and takes the frontend off `egressclients` again.
+The certificate authority still reaches the server inbound on port 80 (HTTP-01).
+
+Open item: the nginx ACME module in the frontend image has no forward-proxy setting (checked 1 Dec 2026 in the
+module's directives: `acme_issuer` takes `uri`, `account_key`, `challenge`, `contact`, `external_account_key`,
+`profile`, `ssl_trusted_certificate`, `ssl_verify`, `state_path`, `accept_terms_of_service`). It ignores
+`HTTPS_PROXY`, so issuance stays blocked until the frontend's ACME client is replaced by one that uses the proxy.
 
 ## Checked (2026-11-28, throwaway containers)
 

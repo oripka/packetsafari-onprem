@@ -392,7 +392,7 @@ def test_fresh_install_and_upgrade_render_preserve_customer_egress(tmp_path, mon
     operations.ensure_runtime_dirs(layout)
     operations._write_json(layout.release_manifest_path, {"images": {
         name: f"example/{name}@sha256:{'a' * 64}"
-        for name in ("frontend", "backend", "worker", "egress-ironproxy", "egress-firewall")
+        for name in ("frontend", "backend", "worker", "egress-ironproxy")
     }})
     monkeypatch.setattr(operations, "_run_script", lambda root, script, args: render_compose.main(args))
     operations.render_compose(layout, layout.release_manifest_path, source_root=root)

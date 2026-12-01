@@ -15,7 +15,7 @@ set -euo pipefail
 ARCH="amd64"
 OUTPUT=""
 UBUNTU="24.04"
-PACKAGES="ca-certificates curl python3 tar openssl zstd docker.io docker-compose-v2"
+PACKAGES="ca-certificates curl python3 tar openssl zstd docker.io docker-compose-v2 restic openssh-client"
 
 while [ $# -gt 0 ]; do
   case "$1" in

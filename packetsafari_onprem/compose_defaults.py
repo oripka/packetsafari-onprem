@@ -28,6 +28,97 @@ REDIS_STACK_COMMAND = (
     + "MAXSEARCHRESULTS 10000 MAXAGGREGATERESULTS 10000 --loadmodule /opt/redis-stack/lib/rejson.so'"
 )
 
+# The engine service: the only container with packet engines. Releases before the
+# rename call it "packet-gateway" and run it with the backend package and Postgres
+# settings; from the rename on it runs standalone and the worker forwards to it.
+ENGINE_SERVICE = "packet-engine"
+LEGACY_ENGINE_SERVICE = "packet-gateway"
+ENGINE_SERVICES = (ENGINE_SERVICE, LEGACY_ENGINE_SERVICE)
+# The release script publishes an own engine image (first as "packet-gateway")
+# since main-repo commit e51049cf82 (2026-11-28 12:14:11 CET). A manifest built
+# earlier that names no engine image ran the engine from the worker image.
+OWN_ENGINE_IMAGE_SINCE = "2026-11-28T11:14:11+00:00"
+
+
+def _manifest_image(images: dict, key: str) -> str:
+    value = images.get(key)
+    if isinstance(value, dict):
+        return str(value.get("image") or "")
+    return str(value or "")
+
+
+def _built_after_own_engine_image(built_at: str) -> bool:
+    from datetime import datetime, timezone
+
+    try:
+        built = datetime.fromisoformat(built_at.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return True  # An unreadable build time proves nothing about the worker image.
+    if built.tzinfo is None:
+        built = built.replace(tzinfo=timezone.utc)
+    return built >= datetime.fromisoformat(OWN_ENGINE_IMAGE_SINCE)
+
+
+def engine_release(manifest: dict, *, strict: bool = True) -> tuple[str, str]:
+    """Engine service name and image of a release manifest.
+
+    - "packet-engine" image: a release after the rename (standalone engine
+      service, worker without engine).
+    - "packet-gateway" image: a release before the rename; its topology stays.
+    - neither: only a manifest built before the release script published an
+      own engine image (builtAt earlier than OWN_ENGINE_IMAGE_SINCE, or no
+      builtAt) ran the engine from the worker image. A later manifest without
+      an engine image is malformed: strict callers refuse it, the others get
+      an empty image.
+    """
+    images = manifest.get("images") if isinstance(manifest.get("images"), dict) else {}
+    for service in ENGINE_SERVICES:
+        image = _manifest_image(images, service)
+        if image:
+            return service, image
+    built_at = str(manifest.get("builtAt") or "")
+    if built_at and _built_after_own_engine_image(built_at):
+        if strict:
+            raise ValueError(
+                "Release manifest names no engine image (neither packet-engine nor packet-gateway) although it "
+                f"was built at {built_at}, after releases started to ship their own engine image; such a "
+                "release's worker image has no packet engine to fall back on. Republish it with its packet-engine image."
+            )
+        return LEGACY_ENGINE_SERVICE, ""
+    return LEGACY_ENGINE_SERVICE, _manifest_image(images, "worker") or _manifest_image(images, "backend")
+
+
+# The packet-engine image runs the Rust engine service (`packet-engine gateway`, image
+# FROM scratch: no shell, no Python) from the main-repo image switch on; earlier
+# packet-engine images ran `python3 -m packetsafari.packet_gateway`. Rule: a manifest
+# whose builtAt is at or after this instant gets the Rust command and health check; an
+# earlier, missing or unreadable builtAt keeps the Python ones. Set this to the commit
+# time of the image switch before the first release that contains it.
+RUST_ENGINE_SERVICE_SINCE = "2026-11-30T22:42:20+00:00"
+
+
+def engine_service_runs_rust(manifest: dict, engine_service: str) -> bool:
+    """True when the release's engine image runs `packet-engine gateway` (no Python inside)."""
+    if engine_service != ENGINE_SERVICE:
+        return False
+    from datetime import datetime, timezone
+
+    try:
+        built = datetime.fromisoformat(str(manifest.get("builtAt") or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if built.tzinfo is None:
+        built = built.replace(tzinfo=timezone.utc)
+    return built >= datetime.fromisoformat(RUST_ENGINE_SERVICE_SINCE)
+
+
+def engine_service_in(services) -> str:
+    """The engine service name a Compose base, its service mapping or a name list uses."""
+    if ENGINE_SERVICE not in services and LEGACY_ENGINE_SERVICE in services:
+        return LEGACY_ENGINE_SERVICE
+    return ENGINE_SERVICE
+
+
 def redis_command(profile: str, *, maxmemory_env: str = "") -> str:
     if profile == "saas":
         command = REDIS_STACK_COMMAND

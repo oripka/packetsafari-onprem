@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
@@ -186,7 +187,31 @@ def build_parser() -> argparse.ArgumentParser:
     storage.add_argument("--ignore-storage-preflight", action="store_true")
     storage.add_argument("--json", action="store_true")
 
-    backup = subparsers.add_parser("backup", help="Take a full backup now (stops application services briefly).")
+    backup = subparsers.add_parser(
+        "backup",
+        help="Full local backup (stops the application briefly), or `backup offsite ...` for running, encrypted off-site backups.",
+        description=(
+            "packetsafari-ops backup                      full local backup; stops application services briefly\n"
+            "packetsafari-ops backup offsite setup        choose the off-site target and create the encryption password\n"
+            "packetsafari-ops backup offsite run          back up now while the application keeps running\n"
+            "packetsafari-ops backup offsite schedule     run every night (systemd timer); --disable removes it\n"
+            "packetsafari-ops backup offsite status       last backup, age and schedule\n"
+            "packetsafari-ops backup offsite list         backups held off-site\n"
+            "packetsafari-ops backup offsite verify       download a backup and check it without touching live data\n"
+            "packetsafari-ops backup offsite restore      replace database and capture storage from a backup (--yes)"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    backup.add_argument("target", nargs="?", choices=["offsite"], help="Omit for a full local backup.")
+    backup.add_argument("action", nargs="?", choices=["setup", "run", "schedule", "status", "list", "verify", "restore"])
+    backup.add_argument("--repository", help="restic repository, e.g. sftp:u123@u123.your-storagebox.de:packetsafari or s3:https://host/bucket/path.")
+    backup.add_argument("--ssh-port", type=int, help="SSH port of an sftp repository (Hetzner Storage Box: 23).")
+    backup.add_argument("--keep-days", type=int, help="Backups older than this many days are removed (default 35).")
+    backup.add_argument("--password-file", help="Use this existing encryption password, e.g. when reconnecting a rebuilt host to its repository.")
+    backup.add_argument("--time", help="Daily start time for `schedule`, HH:MM host local time (default 03:00).")
+    backup.add_argument("--disable", action="store_true", help="With `schedule`: remove the nightly timer.")
+    backup.add_argument("--id", help="Backup id for verify/restore (default: the latest complete backup).")
+    backup.add_argument("--yes", action="store_true", help="Confirm `restore`, which replaces live data.")
     backup.add_argument("--json", action="store_true")
 
     setup = subparsers.add_parser("setup", help="Guided first-time configuration: URL, identity, mail, AI endpoint, administrator. Resumable.")
@@ -583,7 +608,32 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(storage_migrate(args), indent=2))
         return 0
     if args.command == "backup":
-        print(json.dumps(backup_now(args), indent=2))
+        if args.target != "offsite":
+            print(json.dumps(backup_now(args), indent=2))
+            return 0
+        from . import offsite_backup
+
+        handlers = {
+            "setup": offsite_backup.setup,
+            "run": offsite_backup.run,
+            "schedule": offsite_backup.schedule,
+            "status": offsite_backup.status_command,
+            "list": offsite_backup.list_command,
+            "verify": offsite_backup.verify,
+            "restore": offsite_backup.restore,
+        }
+        if args.action not in handlers:
+            parser.error("backup offsite needs one of: " + ", ".join(handlers))
+        try:
+            payload = handlers[args.action](args)
+        except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+            ui.log("error", f"backup offsite {args.action} failed: {exc}")
+            return 1
+        print(json.dumps(payload, indent=2) if args.json else offsite_backup.format_result(payload))
+        if args.action == "status" and payload.get("configured") and not payload.get("healthy"):
+            return 1
+        if args.action == "setup" and payload.get("status") != "ready":
+            return 2
         return 0
     if args.command == "status":
         payload = status(runtime_layout(args.runtime_root, args.container_runtime_root))

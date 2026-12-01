@@ -384,7 +384,7 @@ def enable(layout, *, mode: str, hostname: str, cert: str = "", key: str = "", e
     values.update({
         "PACKETSAFARI_TLS_MODE": mode, "PACKETSAFARI_TLS_DOMAIN": hostname,
         "PACKETSAFARI_TLS_HTTP_PUBLISH": str(http_port), "PACKETSAFARI_TLS_HTTPS_PUBLISH": str(https_port),
-        "PACKETSAFARI_FRONTEND_PUBLISH": "127.0.0.1:3000", "PACKETSAFARI_BACKEND_PUBLISH": "127.0.0.1:8080",
+        "PACKETSAFARI_FRONTEND_PUBLISH": "127.0.0.1:3000",
         "APP_BASE_URL": public_url, "PACKETSAFARI_PUBLIC_BASE_URL": public_url, "PACKETSAFARI_AUTH_COOKIE_SECURE": "true",
     })
     for name in ("PACKETSAFARI_TLS_ACME_CONTACT", "PACKETSAFARI_TLS_ACME_ACCEPT_TOS", "PACKETSAFARI_TLS_ACME_DIRECTORY",
@@ -509,6 +509,10 @@ def run(args) -> int:
     layout = operations.runtime_layout(args.runtime_root, args.container_runtime_root)
 
     def restart(target_layout, *, all_services: bool) -> None:
+        if not all_services:
+            operations.render_compose(target_layout, target_layout.release_manifest_path,
+                                      profile=operations._active_deployment_profile(target_layout))
+            operations._restart_ironproxy_if_running(target_layout)
         operations.docker_compose_up(target_layout, services=None if all_services else ["frontend"])
 
     def show(payload: dict, text: str) -> None:

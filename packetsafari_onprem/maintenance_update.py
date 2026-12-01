@@ -7,7 +7,8 @@ import time
 import uuid
 
 from . import deployment_proxy as proxy, workload_drain
-from .fleet_update import COHORT, name, ready
+from .compose_defaults import LEGACY_ENGINE_SERVICE, engine_service_in
+from .fleet_update import COHORT, cohort, name, ready
 from .rolling_update import read, save
 
 
@@ -40,9 +41,11 @@ def restore_before_changes(runtime, journal, timeout):
         restart += ':' + str(policy['MaximumRetryCount'])
     proxy.docker('update', '--restart=' + restart, worker)
     proxy.docker('start', worker)
-    ready(runtime, [name(service, active) for service in COHORT], timeout)
+    # The serving base may still name the engine service packet-gateway (before the rename).
+    base = stack['fleetBases'][active]['services']
+    ready(runtime, [name(service, active) for service in cohort(base) if service in base], timeout)
     proxy.switch(runtime.directory / 'proxy', stack['proxyName'],
-                 runtime.container(active), gateway=runtime.container(name('packet-gateway', active)),
+                 runtime.container(active), gateway=runtime.container(name(engine_service_in(base), active)),
                  drain_timeout=0)
     journal['phase'] = 'aborted-before-changes'
     save(runtime.journal_file, journal)
@@ -103,9 +106,17 @@ def deploy(runtime, *, prepare, start, verify=lambda: None, commit=lambda: None,
             return {'status': 'draining', 'scope': 'maintenance', 'message': 'Ingress paused; jobs and dependencies retained. Repeat update.'}
         # Inactive services are included explicitly so no old code can survive a migration.
         configured = read(runtime.compose_file)['services']
-        services = [name(service, slot) for slot in ('backend', 'backend-green') for service in COHORT
+        services = [name(service, slot) for slot in ('backend', 'backend-green') for service in (*COHORT, LEGACY_ENGINE_SERVICE)
                     if name(service, slot) in configured]
         runtime.dc('stop', *services)
+        # A release that renames the engine service (packet-gateway -> packet-engine) leaves the old
+        # containers out of the new Compose file. Remove them while this file still names them: the
+        # new engine service takes the same static addresses, and nothing could start them again.
+        # If the target still uses the old name, start() simply creates them again.
+        legacy = [name(LEGACY_ENGINE_SERVICE, slot) for slot in ('backend', 'backend-green')
+                  if name(LEGACY_ENGINE_SERVICE, slot) in configured]
+        if legacy:
+            runtime.dc('rm', '-f', *legacy)
         phase(runtime, journal, 'preparing')
     if journal['phase'] == 'preparing':
         print('Maintenance: preparing configuration and the selected backup policy', file=sys.stderr, flush=True)
@@ -127,9 +138,10 @@ def deploy(runtime, *, prepare, start, verify=lambda: None, commit=lambda: None,
         phase(runtime, journal, 'opening')
     if journal['phase'] == 'opening':
         print('Maintenance: checking readiness before reopening ingress', file=sys.stderr, flush=True)
-        ready(runtime, list(COHORT), timeout)
+        target_services = journal['targetBase']['services']
+        ready(runtime, [service for service in cohort(target_services) if service in target_services], timeout)
         proxy.switch(runtime.directory / 'proxy', stack['proxyName'], runtime.container('backend'),
-                     gateway=runtime.container('packet-gateway'), drain_timeout=0)
+                     gateway=runtime.container(engine_service_in(target_services)), drain_timeout=0)
         journal.setdefault('timing', {})['ingressReopenedAt'] = time.time()
         save(runtime.journal_file, journal)
         try:
