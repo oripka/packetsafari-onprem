@@ -865,7 +865,7 @@ def _configure_proxy(ctx: MenuContext) -> None:
     if not proxy_url:
         return
     no_proxy = input("NO_PROXY value [leave current/default]: ").strip()
-    if not _confirm("Save the proxy configuration and restart egress-ironproxy?"):
+    if not _confirm("Save the proxy configuration and restart egress-proxy?"):
         return
     try:
         payload = configure_upstream_proxy(
@@ -892,7 +892,7 @@ def _configure_proxy(ctx: MenuContext) -> None:
 def _clear_proxy(ctx: MenuContext) -> None:
     _clear()
     _terminal_header("Clear Corporate Proxy", ctx)
-    if not _confirm("Remove HTTP_PROXY, HTTPS_PROXY and NO_PROXY, then restart egress-ironproxy?"):
+    if not _confirm("Remove HTTP_PROXY, HTTPS_PROXY and NO_PROXY, then restart egress-proxy?"):
         return
     try:
         payload = configure_upstream_proxy(
@@ -1109,8 +1109,8 @@ def _configuration_items(_ctx: MenuContext) -> list[MenuItem]:
         MenuItem("Configuration status", "Show configured key names and presence without printing secret values.", action=_show_config_status),
         MenuItem("Complete required configuration", "Prompt for missing manifest-required values using the canonical config workflow.", action=_prompt_required_config),
         MenuItem("Run deployment readiness", "Validate required values and the running deployment without revealing secrets.", action=_run_doctor),
-        MenuItem("Configure upstream proxy", "Set the corporate HTTP/HTTPS proxy and restart egress-ironproxy.", action=_configure_proxy),
-        MenuItem("Clear upstream proxy", "Remove managed proxy variables and restart egress-ironproxy.", action=_clear_proxy, danger=True),
+        MenuItem("Configure upstream proxy", "Set the corporate HTTP/HTTPS proxy and restart egress-proxy.", action=_configure_proxy),
+        MenuItem("Clear upstream proxy", "Remove managed proxy variables and restart egress-proxy.", action=_clear_proxy, danger=True),
     ]
 
 

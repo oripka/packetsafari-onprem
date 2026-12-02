@@ -31,14 +31,14 @@ VOLUME_DIRECTORIES: dict[str, tuple[str, str, str, str]] = {
     "packetsafari-redis": ("redis", "redis", "/data", "task queue and cache (rebuilt automatically)"),
     "packetsafari-codexruntime": ("codex", "backend", "/var/lib/packetsafari/codex", "Agent runtime state and provider login"),
     "packetsafari-agentcli-runtime": ("agent-cli/runtime", "worker", "/run/packetsafari-cli", "Agent CLI socket (transient)"),
-    "packetsafari-agentcli-workspaces": ("agent-cli/workspaces", "agent-cli-runner", "/workspaces", "Agent CLI workspaces"),
-    "packetsafari-agent-harness-runtime": ("agent-harness/runtime", "agent-harness-runner", "/run/packetsafari-harness", "Agent harness runner socket (transient, Go set)"),
-    "packetsafari-egress-proxy-certs": ("egress/certs", "egress-ironproxy", "/var/lib/packetsafari/egress-proxy", "egress proxy certificates"),
-    "packetsafari-egress-monitor": ("egress/monitor", "egress-ironproxy", "/var/log/packetsafari/iron-proxy", "egress proxy log"),
+    "packetsafari-agentcli-workspaces": ("agent-cli/workspaces", "script-sandbox", "/workspaces", "evidence script sandbox workspaces"),
+    "packetsafari-agent-harness-runtime": ("agent-harness/runtime", "agent-runner", "/run/packetsafari-harness", "agent-runner socket (transient, Go set)"),
+    "packetsafari-egress-proxy-certs": ("egress/certs", "egress-proxy", "/var/lib/packetsafari/egress-proxy", "egress proxy certificates"),
+    "packetsafari-egress-monitor": ("egress/monitor", "egress-proxy", "/var/log/packetsafari/iron-proxy", "egress proxy log"),
 }
 
 # Volumes only one service set uses. The Go set has no Redis; the Python set has no
-# agent harness runner. Each set's compose file declares only its own volumes.
+# agent-runner. Each set's compose file declares only its own volumes.
 PYTHON_ONLY_VOLUMES = ("packetsafari-redis",)
 GO_ONLY_VOLUMES = ("packetsafari-agent-harness-runtime",)
 

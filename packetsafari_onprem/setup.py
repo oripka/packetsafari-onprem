@@ -57,7 +57,7 @@ AI_DEFAULT_URLS = {
 # Hosts the backend (Python set) or api (Go set) can reach without an egress approval
 # (mirrors ai_egress_approval.py). "packet-gateway" is the engine service's old host name
 # (a network alias for one release).
-INTERNAL_HOSTS = {"localhost", "127.0.0.1", "::1", "backend", "worker", "api", "go-worker", "packet-engine",
+INTERNAL_HOSTS = {"localhost", "127.0.0.1", "::1", "backend", "worker", "app", "packet-engine",
                   "packet-gateway", "agent-stream-gateway"}
 INTERNAL_SUFFIXES = (".svc.packetsafari.internal",)
 
@@ -567,10 +567,10 @@ def step_admin(ctx: SetupContext) -> None:
         out_path = tmp_dir / "setup-admin-result.json"
         go = operations._runs_go_set(ctx.layout)
         if go:
-            # Go set: the api binary's own subcommand (no shell or Python in the image); same JSON result.
-            service = operations.active_runtime_service(ctx.layout, "api")
+            # Go set: the app binary's own subcommand (no shell or Python in the image); same JSON result.
+            service = operations.active_runtime_service(ctx.layout, "app")
             command = ["/packetsafari-api", "create-admin", "-email", email, "-username", username, "-password-stdin"]
-            manual = f"docker exec -it packetsafari-api /packetsafari-api create-admin -email {email}"
+            manual = f"docker exec -it packetsafari-app /packetsafari-api create-admin -email {email}"
         else:
             service = operations.active_backend_service(ctx.layout)
             command = ["python3", "/app/scripts/create_initial_admin.py", "--email", email, "--username", username, "--password-stdin"]

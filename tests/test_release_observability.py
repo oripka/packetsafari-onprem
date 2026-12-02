@@ -101,7 +101,7 @@ class ReleaseObservabilityTest(unittest.TestCase):
                                                        'trustedCidrs': ['192.0.2.10/32']}}))
             args = SimpleNamespace(runtime_root=root, container_runtime_root=root, profile='saas',
                                    public_url='https://app.example.test', origin_peer_ip='192.0.2.11')
-            error = urllib.error.HTTPError('https://app.example.test/sharkd', 401, 'Unauthorized', {}, None)
+            error = urllib.error.HTTPError('https://app.example.test/packet-ws', 401, 'Unauthorized', {}, None)
             doctor = {'ok': True, 'checks': [{'name': 'intelligence_updates', 'ok': True, 'feeds': [
                 {'id': 'signup_email', 'enabled': True, 'status': 'error', 'updatedAt': '',
                  'lastAttemptAt': '2026-09-25T08:00:00Z', 'lastError': 'source unavailable'}]}]}

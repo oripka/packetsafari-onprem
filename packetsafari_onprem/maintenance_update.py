@@ -7,7 +7,7 @@ import time
 import uuid
 
 from . import deployment_proxy as proxy, workload_drain
-from .compose_defaults import LEGACY_ENGINE_SERVICE, engine_service_in, front
+from .compose_defaults import LEGACY_ENGINE_SERVICE, deployment_proxy_image_entry, engine_service_in, front
 from .fleet_update import COHORT, GO_COHORT, begin_worker, cohort, name, ready
 from .rolling_update import read, save
 
@@ -231,5 +231,5 @@ def upgrade(layout, args, manifest, *, source, backup_mode, backup_proof, ops):
         stack['configurationFingerprint'] = fingerprints([Path(path) for path in recorded])
         save(runtime.stack_file, stack)
     outcome = deploy(runtime, prepare=prepare, start=start, verify=verify, commit=commit,
-                     proxy_image=image_ref(manifest['images'].get('deployment-proxy')), timeout=args.health_timeout)
+                     proxy_image=image_ref(deployment_proxy_image_entry(manifest['images'])), timeout=args.health_timeout)
     return {**result, **outcome}

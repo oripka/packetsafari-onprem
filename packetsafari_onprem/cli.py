@@ -321,9 +321,9 @@ def build_parser() -> argparse.ArgumentParser:
     config.add_argument("--proxy-url", help="Corporate HTTP proxy URL to use for both HTTP_PROXY and HTTPS_PROXY.")
     config.add_argument("--http-proxy", help="Corporate HTTP proxy URL for HTTP_PROXY.")
     config.add_argument("--https-proxy", help="Corporate HTTP proxy URL for HTTPS_PROXY.")
-    config.add_argument("--no-proxy", help="Comma-separated NO_PROXY value for egress-ironproxy.")
+    config.add_argument("--no-proxy", help="Comma-separated NO_PROXY value for egress-proxy.")
     config.add_argument("--clear", action="store_true", help="Remove HTTP_PROXY, HTTPS_PROXY, and NO_PROXY from ironproxy.env.")
-    config.add_argument("--restart", action="store_true", help="Restart egress-ironproxy after writing ironproxy.env.")
+    config.add_argument("--restart", action="store_true", help="Restart egress-proxy after writing ironproxy.env.")
     add_download_args(config)
 
     egress = subparsers.add_parser("egress", help="Manage purpose-scoped deployment egress approvals.")

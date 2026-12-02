@@ -121,38 +121,66 @@ def engine_service_in(services) -> str:
 
 PYTHON_FRONT = {"mode": "python", "service": "backend", "worker": "worker", "init": "init", "port": 80,
                 "healthPath": "/api/v2/health", "greenIp": "172.20.0.27", "drainMarker": True}
-GO_FRONT = {"mode": "go", "service": "api", "worker": "go-worker", "init": "api-init", "port": 8080,
+# Go set names since the 2 Dec 2026 rename (api -> app, api-init -> app-init, go-worker -> worker,
+# agent-harness-runner -> agent-runner). Both sets call their worker "worker".
+GO_FRONT = {"mode": "go", "service": "app", "worker": "worker", "init": "app-init", "port": 8080,
             "healthPath": "/healthz", "greenIp": "172.20.0.63", "drainMarker": False}
-GO_SERVICES = ("api", "api-init", "go-worker", "agent-harness-runner")
-# Release manifest image keys of the Go set (api-init runs the api image with `init`).
-GO_IMAGE_KEYS = ("api", "go-worker", "agent-harness-runner")
-# Services only the Python set renders; the Go set has no Redis, no Celery worker and
-# no separate stream gateway.
-PYTHON_ONLY_SERVICES = ("backend", "worker", "agent-stream-gateway", "redis")
+GO_SERVICES = ("app", "app-init", "worker", "agent-runner")
+# Go services the Python set does not have under the same name (stale when a Python release is rendered).
+GO_ONLY_SERVICES = ("app", "app-init", "agent-runner")
+# Release manifest image keys of the Go set (app-init runs the app image with `init`; script-sandbox runs the
+# agent-runner image). A manifest is a Go release when it names an "app" image.
+GO_IMAGE_KEYS = ("app", "worker", "agent-runner")
+# Services only the Python set renders; the Go set has no Redis, no separate stream gateway and serves
+# from app instead of backend. "worker" exists in both sets.
+PYTHON_ONLY_SERVICES = ("backend", "agent-stream-gateway", "redis")
+# The Python worker's block name in the on-prem template; rendered as "worker" for a Python release.
+PYTHON_WORKER_TEMPLATE_SERVICE = "worker-python"
 
 
 def release_runs_go(manifest: dict) -> bool:
-    """True when a release manifest carries the Go service set (api, go-worker, agent-harness-runner).
+    """True when a release manifest carries the Go service set (app, worker, agent-runner images).
 
-    Signed releases from before the Go cut-over name no "api" image and keep the Python
-    set, so a rollback to one renders exactly what it shipped with. A manifest naming only
-    part of the Go set is malformed and refused.
+    Signed releases from before the Go cut-over name no "app" image and keep the Python
+    set (their "worker" image is the Celery worker), so a rollback to one renders exactly
+    what it shipped with. A manifest naming "app" without the rest of the Go set is malformed
+    and refused.
     """
     images = manifest.get("images") if isinstance(manifest, dict) and isinstance(manifest.get("images"), dict) else {}
-    present = [key for key in GO_IMAGE_KEYS if _manifest_image(images, key)]
-    if not present:
+    if not _manifest_image(images, "app"):
         return False
-    missing = [key for key in GO_IMAGE_KEYS if key not in present]
+    missing = [key for key in GO_IMAGE_KEYS if not _manifest_image(images, key)]
     if missing:
         raise ValueError("Release manifest names part of the Go service set; missing image entries: " + ", ".join(missing))
     return True
 
 
 def front(services) -> dict:
-    """The service the deployment proxy serves: the Go api when the base has one, else the Python backend."""
+    """The service the deployment proxy serves: the Go app when the base has one, else the Python backend."""
     if isinstance(services, dict) and isinstance(services.get("services"), dict):
         services = services["services"]
-    return dict(GO_FRONT if "api" in services else PYTHON_FRONT)
+    if "app" not in services:
+        return dict(PYTHON_FRONT)
+    serving = dict(GO_FRONT)
+    if "worker" not in services:
+        # One app container runs the jobs as well (PACKETSAFARI_APP_ROLE=all, Go D24): drain it.
+        serving["worker"] = "app"
+    return serving
+
+
+def egress_proxy_image(images: dict) -> str:
+    """The egress proxy image of a release manifest ("egress-ironproxy" in releases before the rename)."""
+    return _manifest_image(images, "egress-proxy") or _manifest_image(images, "egress-ironproxy")
+
+
+def deployment_proxy_image_entry(images: dict):
+    """The deployment proxy image entry of a release manifest ("deployment-proxy" before the rename)."""
+    return images.get("proxy") or images.get("deployment-proxy")
+
+
+def script_sandbox_image(images: dict) -> str:
+    """The evidence script sandbox image: the agent-runner image, or the agent-cli-runner image of older releases."""
+    return _manifest_image(images, "agent-runner") or _manifest_image(images, "agent-cli-runner")
 
 
 def redis_command(profile: str, *, maxmemory_env: str = "") -> str:

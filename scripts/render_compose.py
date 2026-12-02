@@ -13,12 +13,15 @@ from packetsafari_onprem.compose_defaults import (  # noqa: E402
     LEGACY_ENGINE_SERVICE,
     GO_SERVICES,
     PYTHON_ONLY_SERVICES,
+    PYTHON_WORKER_TEMPLATE_SERVICE,
     REDIS_PLAIN_IMAGE,
     REDIS_STACK_IMAGE,
     engine_release,
+    egress_proxy_image,
     engine_service_runs_rust,
     redis_command,
     release_runs_go,
+    script_sandbox_image,
 )
 
 
@@ -51,7 +54,7 @@ def _omit_frontend(manifest: dict, profile: str) -> bool:
 
 def _packet_engine_network_exposure(manifest: dict, profile: str) -> str:
     """Only the frontend and the deployment proxy publish host ports; the browser
-    packet endpoint is the frontend's /sharkd or the deployment proxy's 4448."""
+    packet endpoint is the frontend's /packet-ws or the deployment proxy's 4448."""
     return 'expose:\n      - "8092"'
 
 
@@ -82,9 +85,9 @@ def _frontend_acme_values(runtime_env: dict[str, str], go: bool = False) -> dict
         return {"frontend_acme_environment": "", "frontend_acme_volume": "", "frontend_acme_network": ""}
     return {
         "frontend_acme_environment": (
-            '      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"\n'
-            '      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"\n'
-            f'      NO_PROXY: "localhost,127.0.0.1,::1,{"api" if go else "backend,agent-stream-gateway"},packet-engine,packet-gateway,.svc.packetsafari.internal,172.20.0.0/24"\n'
+            '      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"\n'
+            '      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"\n'
+            f'      NO_PROXY: "localhost,127.0.0.1,::1,{"app" if go else "backend,agent-stream-gateway"},packet-engine,packet-gateway,.svc.packetsafari.internal,172.20.0.0/24"\n'
             "      PACKETSAFARI_TLS_ACME_PROXY_CA_FILE: /etc/packetsafari/egress-proxy/ca.crt"
         ),
         "frontend_acme_volume": "      - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro",
@@ -163,8 +166,8 @@ _PYTHON_FRONT_DEPENDENCIES = (
     "      backend:\n        condition: service_started\n"
     "      agent-stream-gateway:\n        condition: service_healthy"
 )
-_GO_FRONT_DEPENDENCIES = "      api:\n        condition: service_healthy"
-# Postgres connections: api (20) + go-worker (16) per generation, two generations during
+_GO_FRONT_DEPENDENCIES = "      app:\n        condition: service_healthy"
+# Postgres connections: app (20) + worker (16) per generation, two generations during
 # a generation update, plus psql/maintenance headroom.
 _GO_POSTGRES_COMMAND = '    command: ["postgres", "-c", "max_connections=200"]'
 
@@ -174,7 +177,7 @@ def _service_set_values(go: bool) -> dict[str, str]:
     if go:
         return {
             # The frontend's server-side /api proxy defaults to http://backend.
-            "frontend_front_environment": '      NUXT_INTERNAL_API_BASE: "http://api:8080"',
+            "frontend_front_environment": '      NUXT_INTERNAL_API_BASE: "http://app:8080"',
             "frontend_front_dependencies": _GO_FRONT_DEPENDENCIES,
             "postgres_command": _GO_POSTGRES_COMMAND,
         }
@@ -188,12 +191,13 @@ def _service_set_values(go: bool) -> dict[str, str]:
 def _select_service_set(compose_text: str, go: bool) -> str:
     """Keep only the services of the release's set (Go or Python)."""
     if go:
-        for service in (*PYTHON_ONLY_SERVICES, "storage-init"):
+        for service in (*PYTHON_ONLY_SERVICES, PYTHON_WORKER_TEMPLATE_SERVICE, "storage-init"):
             compose_text = _remove_service_block(compose_text, service)
         return compose_text.replace("\n  storage-init-go:\n", "\n  storage-init:\n", 1)
+    # Both sets name their worker "worker": the template keeps the Python one as worker-python.
     for service in (*GO_SERVICES, "storage-init-go"):
         compose_text = _remove_service_block(compose_text, service)
-    return compose_text
+    return compose_text.replace(f"\n  {PYTHON_WORKER_TEMPLATE_SERVICE}:\n", "\n  worker:\n", 1)
 
 
 def _remove_service_block(compose_text: str, service: str) -> str:
@@ -229,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     template = Path(args.template).read_text(encoding="utf-8")
     images = manifest.get("images") or {}
     backend_image = image_ref(images, "backend")
-    agent_cli_image = image_ref(images, "agent-cli-runner")
+    sandbox_image = script_sandbox_image(images)
     try:
         engine_service, engine_image = engine_release(manifest)
         go = release_runs_go(manifest)
@@ -249,18 +253,22 @@ def main(argv: list[str] | None = None) -> int:
         "engine_service": engine_service,
         "packet_engine_image": engine_image,
         **_engine_topology(engine_service, rust_engine,
-                           "http://api:8080" if go else "http://backend:80"),
-        "api_image": image_ref(images, "api"),
-        "go_worker_image": image_ref(images, "go-worker"),
-        "agent_harness_runner_image": image_ref(images, "agent-harness-runner"),
+                           "http://app:8080" if go else "http://backend:80"),
+        "app_image": image_ref(images, "app"),
+        "go_worker_image": image_ref(images, "worker") if go else "",
+        "agent_runner_image": image_ref(images, "agent-runner"),
         **_service_set_values(go),
-        "agent_cli_runner_image": agent_cli_image,
-        "agent_cli_runner_dependency": (
-            "      agent-cli-runner:\n        condition: service_healthy" if agent_cli_image else ""
+        "script_sandbox_image": sandbox_image,
+        "script_sandbox_dependency": (
+            "      script-sandbox:\n        condition: service_healthy" if sandbox_image else ""
         ),
+        # The agent-runner image answers its own ping; an older agent-cli-runner image only has the socket.
+        "script_sandbox_healthcheck": json.dumps(
+            ["CMD", "/agent-runner", "--health", "--socket", "/run/packetsafari-cli/runner.sock"]
+            if image_ref(images, "agent-runner") else ["CMD", "test", "-S", "/run/packetsafari-cli/runner.sock"]),
         "redis_image": image_ref(images, "redis", REDIS_STACK_IMAGE if args.profile == "saas" else REDIS_PLAIN_IMAGE),
         "postgres_image": image_ref(images, "postgres", "postgres:16"),
-        "egress_ironproxy_image": image_ref(images, "egress-ironproxy"),
+        "egress_proxy_image": egress_proxy_image(images),
         "vector_image": image_ref(images, "vector", "timberio/vector:0.39.0-alpine"),
         "runtime_env_path": args.runtime_env_path,
         "ironproxy_env_path": args.ironproxy_env_path,
@@ -279,17 +287,17 @@ def main(argv: list[str] | None = None) -> int:
             'wait -n "$${PIDS[@]}"; EXIT_CODE=$$?; shutdown; wait || true; exit "$$EXIT_CODE"'),
     }
     required_image_keys = [
-        "api_image",
+        "app_image",
         "go_worker_image",
-        "agent_harness_runner_image",
+        "agent_runner_image",
         "postgres_image",
-        "egress_ironproxy_image",
+        "egress_proxy_image",
     ] if go else [
         "backend_image",
         "worker_image",
         "redis_image",
         "postgres_image",
-        "egress_ironproxy_image",
+        "egress_proxy_image",
     ]
     if not _omit_frontend(manifest, args.profile):
         required_image_keys.insert(0, "frontend_image")
@@ -303,8 +311,8 @@ def main(argv: list[str] | None = None) -> int:
         template = _remove_service_block(template, "frontend")
     # Historical signed manifests predate Packet Lab. Preserve their rollback
     # rendering; new release builders always publish the pinned runner image.
-    if not agent_cli_image:
-        template = _remove_service_block(template, "agent-cli-runner")
+    if not sandbox_image:
+        template = _remove_service_block(template, "script-sandbox")
     Path(args.output).write_text(template, encoding="utf-8")
     return 0
 

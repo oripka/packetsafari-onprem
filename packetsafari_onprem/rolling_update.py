@@ -14,6 +14,13 @@ import time
 import uuid
 
 from . import deployment_proxy as proxy
+from .compose_defaults import deployment_proxy_image_entry
+
+# The deployment proxy's Compose service and on-prem container name (deployment-proxy and
+# packetsafari-deployment-proxy before the 2 Dec 2026 rename). A host activated earlier keeps its
+# container name in stack.json (proxyName).
+PROXY_SERVICE = 'proxy'
+PROXY_CONTAINER = 'packetsafari-proxy'
 
 
 def read(path):
@@ -118,7 +125,7 @@ def compose_config(base, stack, directory):
         engine = services.get(engine_service_in(services))
         if engine is not None:
             engine.setdefault('environment', {})['PACKETSAFARI_CAPTURE_ACCESS_URL'] = f'http://{api}:{serving["port"]}'
-    services['deployment-proxy'] = {
+    services[PROXY_SERVICE] = {
         'image': stack['proxyImage'], 'container_name': stack['proxyName'],
         'restart': 'unless-stopped',
         'networks': {network: {'ipv4_address': '172.20.0.26'}, 'edge': {}},
@@ -128,11 +135,11 @@ def compose_config(base, stack, directory):
     }
     if stack.get('gatewayPorts'):
         from .compose_defaults import engine_service_in
-        services['deployment-proxy']['ports'] = [*stack['ports'], *stack['gatewayPorts']]
+        services[PROXY_SERVICE]['ports'] = [*stack['ports'], *stack['gatewayPorts']]
         services[engine_service_in(services)]['ports'] = []
         (services[engine_service_in(services)].get('networks') or {}).pop('edge', None)
     if 'frontend' in services:
-        services['frontend'].setdefault('environment', {})['NUXT_INTERNAL_API_BASE'] = 'http://deployment-proxy:8080'
+        services['frontend'].setdefault('environment', {})['NUXT_INTERNAL_API_BASE'] = f'http://{PROXY_SERVICE}:8080'
     return config
 
 
@@ -291,7 +298,7 @@ def manage_host(args):
         if not same_application_release(manifest, verified):
             raise ValueError('Enable manifest does not match the installed application release')
         ops.validate_manifest_profile(manifest, expected_profile=args.profile)
-        proxy_image = image_ref(manifest.get('images', {}).get('deployment-proxy'))
+        proxy_image = image_ref(deployment_proxy_image_entry(manifest.get('images', {})))
         if not re.fullmatch(r'.+@sha256:[a-f0-9]{64}', proxy_image):
             raise ValueError('Installed signed release must include a digest-pinned deployment-proxy image')
         base = activation_base(ops._compose_base_command(layout))
@@ -304,7 +311,7 @@ def manage_host(args):
                 raise ValueError('Container-fronted deployments do not yet have a qualified generation drain contract')
             from .fleet_update import begin_worker as begin_front_worker
             begin_front_worker(runtime.container(serving['worker']), serving['drainMarker'])
-        result = bootstrap(runtime, base, proxy_name='packetsafari-deployment-proxy', proxy_image=proxy_image, ingress=ingress)
+        result = bootstrap(runtime, base, proxy_name=PROXY_CONTAINER, proxy_image=proxy_image, ingress=ingress)
         stack = read(runtime.stack_file)
         if manifest.get('runtimeContract'):
             stack['fleetBases'] = {'backend': base, 'backend-green': copy.deepcopy(base)}
@@ -349,8 +356,8 @@ def preflight_activation(layout, manifest, ops):
     from .fleet_update import configuration
     runtime = Runtime(layout.state_dir / 'rolling', layout.compose_file, ops._compose_base_command(layout))
     base = activation_base(runtime.command)
-    stack = bootstrap_stack(base, proxy_name='packetsafari-deployment-proxy',
-                            proxy_image=image_ref(manifest.get('images', {}).get('deployment-proxy')))
+    stack = bootstrap_stack(base, proxy_name=PROXY_CONTAINER,
+                            proxy_image=image_ref(deployment_proxy_image_entry(manifest.get('images', {}))))
     runtime.validate_config(compose_config(base, stack, runtime.directory))
     full = {**stack, 'fleetBases': {'backend': base, 'backend-green': copy.deepcopy(base)}}
     runtime.validate_config(configuration(full, runtime.directory))
@@ -387,7 +394,7 @@ def recover_incomplete_bootstrap(runtime, layout, ingress):
     if proxy.docker('inspect', stack['proxyName'], check=False).returncode == 0:
         return False
     serving = activation_base(runtime.command)['services']
-    if 'deployment-proxy' in serving:
+    if PROXY_SERVICE in serving or 'deployment-proxy' in serving:
         return False
     retained = runtime.directory / f'bootstrap-incomplete-{uuid.uuid4().hex}.json'
     runtime.stack_file.replace(retained)
@@ -420,7 +427,7 @@ def bootstrap(runtime, base, *, proxy_name, proxy_image=proxy.PROXY_IMAGE, ingre
         started = True
         if gateway_ports:
             runtime.dc('up', '-d', '--no-deps', engine)
-        runtime.dc('up', '-d', '--no-deps', serving['service'], 'deployment-proxy')
+        runtime.dc('up', '-d', '--no-deps', serving['service'], PROXY_SERVICE)
         # The proxy master may still be starting after Compose returns.
         deadline = time.monotonic() + 15
         while True:

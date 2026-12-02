@@ -130,7 +130,7 @@ def test_configure_upstream_proxy_rejects_invalid_urls(tmp_path):
         operations.configure_upstream_proxy(_args(tmp_path, proxy_url="zscaler.example:8080"))
 
 
-def test_configure_upstream_proxy_can_restart_egress_ironproxy(tmp_path, monkeypatch):
+def test_configure_upstream_proxy_can_restart_egress_proxy(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(operations, "diagnostics_restart", lambda args: calls.append(args.service))
 
@@ -139,7 +139,7 @@ def test_configure_upstream_proxy_can_restart_egress_ironproxy(tmp_path, monkeyp
     )
 
     assert result["restarted"] is True
-    assert calls == ["egress-ironproxy"]
+    assert calls == ["egress-proxy"]
 
 
 def test_egress_mode_is_explicit_and_reversible(tmp_path, monkeypatch):

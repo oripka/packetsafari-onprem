@@ -37,7 +37,7 @@ def collect(compose, ops_version, run=_run):
             state = item.get('State') or {}
             codex_version = None
             service = labels.get('com.docker.compose.service', '')
-            if metadata_reads < 6 and state.get('Running') and service.removesuffix('-green') in ('backend', 'worker', 'agent-cli-runner'):
+            if metadata_reads < 6 and state.get('Running') and service.removesuffix('-green') in ('backend', 'worker', 'script-sandbox'):
                 metadata_reads += 1
                 try:
                     codex_version = run(['docker', 'exec', item['Id'], 'cat', '/app/build-metadata/codex/version.txt']).strip()[:128]
