@@ -17,15 +17,16 @@ from .compose_defaults import (ENGINE_SERVICE, GO_SERVICES, LEGACY_ENGINE_SERVIC
 from .schema_upgrade import plan as schema_plan
 from .rolling_update import read, save, compose_config
 
-COHORT = ('backend', 'worker', 'agent-stream-gateway', 'agent-cli-runner', ENGINE_SERVICE)
-GO_COHORT = ('api', 'go-worker', 'agent-harness-runner', 'agent-cli-runner', ENGINE_SERVICE)
+COHORT = ('backend', 'worker', 'agent-stream-gateway', 'script-sandbox', ENGINE_SERVICE)
+GO_COHORT = ('app', 'worker', 'agent-runner', 'script-sandbox', ENGINE_SERVICE)
 # The engine service of a base from before the rename keeps its old name and the same green address.
-# Go generation: api .60 -> .63, go-worker .61 -> .64; .65 is reserved for agent-harness-runner, which has no appnet address today.
 GREEN_IP = {'backend': '172.20.0.27', 'worker': '172.20.0.28',
-            'agent-stream-gateway': '172.20.0.29', ENGINE_SERVICE: '172.20.0.31', LEGACY_ENGINE_SERVICE: '172.20.0.31',
-            'api': '172.20.0.63', 'go-worker': '172.20.0.64', 'agent-harness-runner': '172.20.0.65'}
+            'agent-stream-gateway': '172.20.0.29', ENGINE_SERVICE: '172.20.0.31', LEGACY_ENGINE_SERVICE: '172.20.0.31'}
+# Go generation: app .60 -> .63, worker .61 -> .64; .65 is reserved for agent-runner, which has no appnet address
+# today. Both sets call their worker "worker", so the Go addresses override the Python ones for a Go base.
+GO_GREEN_IP = {'app': '172.20.0.63', 'worker': '172.20.0.64', 'agent-runner': '172.20.0.65'}
 SET_SWITCH_NEEDS_MAINTENANCE = ('The release switches between the Python service set (backend, worker, Redis) and the Go set '
-                                '(api, go-worker); that needs maintenance (--maintenance)')
+                                '(app, worker); that needs maintenance (--maintenance)')
 RENAME_NEEDS_MAINTENANCE = ('The engine service is renamed from packet-gateway to packet-engine (or back); its settings '
                             'and the worker change with it, so this update needs maintenance (--maintenance)')
 
@@ -65,8 +66,8 @@ def release_images(current, target, backup_mode):
     go = release_runs_go(target)
     if release_runs_go(current) != go:
         raise ValueError(SET_SWITCH_NEEDS_MAINTENANCE)
-    # cohort() picks the Go members when the service names include the Go front (api).
-    names = cohort({engine, 'api'} if go else {engine})
+    # cohort() picks the Go members when the service names include the Go front (app).
+    names = cohort({engine, 'app'} if go else {engine})
     before = {k: image_ref(v) for k, v in current['images'].items()}
     after = {k: image_ref(v) for k, v in target['images'].items()}
     for key in set(before) | set(after):
@@ -104,10 +105,10 @@ def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proo
             # The serving base still uses the other engine service name.
             raise ValueError(RENAME_NEEDS_MAINTENANCE)
         target['services'][service]['image'] = image
-    if go and 'api-init' in target['services']:
-        # api-init runs the api image; it is shared (not in the cohort), so a generation update only
+    if go and 'app-init' in target['services']:
+        # app-init runs the app image; it is shared (not in the cohort), so a generation update only
         # restages it for the next maintenance. Go schema migrations never run online.
-        target['services']['api-init']['image'] = images['api']
+        target['services']['app-init']['image'] = images['app']
     metadata = directory / 'fleet-release.json'
     if runtime.journal_file.exists():
         saved = read(metadata)
@@ -138,7 +139,7 @@ def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proo
         if go:
             # Go images have no shell or Python: repeat the directory setup with the Go set's
             # storage-init (postgres image), as a one-off of the generation Compose file.
-            # The embedded security content is activated by api-init (`packetsafari-api init`, D23),
+            # The embedded security content is activated by app-init (`packetsafari-api init`, D23),
             # which the Go front depends on in every generation.
             runtime.dc('run', '--rm', '--no-deps', '--pull', 'never', 'storage-init')
             result.update(ops._promote_release(layout, manifest, Path(saved['snapshot']), source=source,
@@ -176,6 +177,7 @@ def configuration(stack, directory):
         names = cohort(base['services'])
         engine = engine_service_in(base['services'])
         serving = front(base)
+        green_ip = {**GREEN_IP, **(GO_GREEN_IP if serving['mode'] == 'go' else {})}
         for logical in names:
             if logical not in base['services']:
                 continue
@@ -188,14 +190,14 @@ def configuration(stack, directory):
             service['depends_on'] = {}
             if (serving['mode'] == 'go' and logical == serving['service']
                     and serving['init'] in base['services']):
-                # The one-shot init (api-init) must stay a completed dependency of the front: otherwise
+                # The one-shot init (app-init) must stay a completed dependency of the front: otherwise
                 # `compose up --wait` reports its normal exit as a failure. Python's init stays reachable through
                 # backend's own base dependencies, which compose keeps for the shared init service.
                 service['depends_on'] = {serving['init']: {'condition': 'service_completed_successfully'}}
-            if green and logical in GREEN_IP:
+            if green and logical in green_ip:
                 for network in service['networks'].values():
                     if isinstance(network, dict) and 'ipv4_address' in network:
-                        network['ipv4_address'] = GREEN_IP[logical]
+                        network['ipv4_address'] = green_ip[logical]
             if green:
                 # Network aliases (the engine service's old host name) belong to the base
                 # generation only: a green copy must not answer them as well.
@@ -206,17 +208,17 @@ def configuration(stack, directory):
             local_names = ','.join(name(item, slot) for item in names)
             for key in ('NO_PROXY', 'no_proxy'):
                 environment[key] = ','.join(filter(None, [environment.get(key) or environment.get('NO_PROXY'), local_names]))
-            if logical in ('backend', 'worker'):
+            if serving['mode'] == 'python' and logical in ('backend', 'worker'):
                 environment.update(POSTGRES_AUTO_RUN_MIGRATIONS='false',
                                    PACKETSAFARI_INITIALIZE_DATABASE_ENABLED='false',
                                    PACKETSAFARI_AGENT_GATEWAY_HOST=name('agent-stream-gateway', slot),
                                    PACKETSAFARI_WORKER_BACKEND_STARTUP_URL=f'http://{name("backend", slot)}/api/v2/system/live')
                 environment['AI_AGENT_STREAM_GATEWAY_INTERNAL_URL'] = f'http://{name("agent-stream-gateway", slot)}:8091'
-            if logical == 'backend' or (logical == 'worker' and engine == ENGINE_SERVICE):
+            if serving['mode'] == 'python' and (logical == 'backend' or (logical == 'worker' and engine == ENGINE_SERVICE)):
                 # Neither has a packet engine (the worker only from the rename on): their engine
                 # requests go to the engine service of their own generation.
                 environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name(engine, slot)}:8092'
-            if logical in ('api', 'go-worker'):
+            if serving['mode'] == 'go' and logical in ('app', 'worker'):
                 environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name(engine, slot)}:8092'
             if logical == ENGINE_SERVICE:
                 # The standalone engine service checks capture access with the front of its generation.
@@ -241,10 +243,10 @@ def validate_shared(old, new):
     if engine_service_in(old['services']) != engine_service_in(new['services']):
         raise ValueError(RENAME_NEEDS_MAINTENANCE)
     if front(old)['mode'] != front(new)['mode']:
-        raise ValueError('The front service changes between the Python backend and the Go api; explicit maintenance required')
+        raise ValueError('The front service changes between the Python backend and the Go app; explicit maintenance required')
     members = cohort(new['services'])
     for service in set(old['services']) | set(new['services']):
-        if service in members or service in (LEGACY_ENGINE_SERVICE, 'init', 'api-init', 'storage-init'):
+        if service in members or service in (LEGACY_ENGINE_SERVICE, 'init', 'app-init', 'storage-init'):
             continue
         if old['services'].get(service) != new['services'].get(service):
             raise ValueError(f'{service} changed and has no qualified overlap/drain contract; explicit maintenance required')
@@ -314,7 +316,7 @@ def run_online_migration(runtime, journal):
     from . import operations as ops
     schema = journal['schemaPlan']
     if front(journal['targetBase'])['mode'] != 'python':
-        raise ValueError('Go schema migrations run in maintenance (api-init), not online')
+        raise ValueError('Go schema migrations run in maintenance (app-init), not online')
     validate_migration_mounts(journal['targetBase']['services']['backend'])
     container = migration_container(journal)
     if proxy.docker('inspect', container, check=False).returncode == 0:
@@ -456,7 +458,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
         inspect_schema = runtime.schema if serving['mode'] == 'python' else runtime.go_schema
         observed = [inspect_schema(journal['oldContainers'][api]), inspect_schema(runtime.container(name(api, candidate)))]
         if serving['mode'] == 'go' and any('\n' in value for value in observed):
-            raise RuntimeError('Go schema migrations are pending; explicit maintenance (api-init) required')
+            raise RuntimeError('Go schema migrations are pending; explicit maintenance (app-init) required')
         if (schema and observed != schema['inputs']) or (not schema and observed[0] != observed[1]):
             raise RuntimeError('Schema/model inputs changed; retained generations require compatible schema')
         # Save intent before candidate workers can consume messages. Any failure

@@ -186,12 +186,12 @@ Expose only the ports needed for the deployment:
 Only the frontend and the deployment proxy publish host ports. Backend, engine service, PostgreSQL and Redis
 publish none; they sit only on the internal app network.
 
-The frontend proxies browser WebSocket traffic from the same-origin `/sharkd`
+The frontend proxies browser WebSocket traffic from the same-origin `/packet-ws`
 path to the internal engine service (`packet-engine`; `packet-gateway` in releases
 before the rename, and an alias of `packet-engine` for one release after it). It is the
 only container with packet engines: the backend and the worker forward their engine
 requests to it. Do not expose `4448/tcp` publicly. Set
-`NUXT_PUBLIC_SHARKD_WS_URL` only when an exceptional deployment intentionally
+`NUXT_PUBLIC_PACKET_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.
 
@@ -266,7 +266,7 @@ explicitly select `unrestricted`; proxy-routed HTTP(S) traffic still traverses
 IronProxy and remains logged, but destinations outside the allowlist are
 permitted and recorded as warnings. Direct arbitrary-protocol egress remains
 impossible: app containers sit only on internal Docker networks, and only
-`egress-ironproxy` has a route out. Select `allowlist` to restore default-deny
+`egress-proxy` has a route out. Select `allowlist` to restore default-deny
 enforcement. The selected mode is retained across upgrades. SaaS deployments
 cannot select unrestricted mode.
 
@@ -303,7 +303,7 @@ The installed wrapper is written to `/opt/packetsafari/bin/packetsafari-ops` dur
   to their command-line equivalents.
 - Deployment rendering fingerprints IronProxy's generated startup policy. If
   the effective allowlist changes, the transaction stops and starts
-  `egress-ironproxy` so the running in-memory policy matches the promoted file;
+  `egress-proxy` so the running in-memory policy matches the promoted file;
   the final update receipt reports the configuration reload.
 - Cockpit configuration and onboarding views never print managed runtime
   secret values. Password entry is masked, signed URL query strings are

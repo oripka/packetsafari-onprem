@@ -21,10 +21,11 @@ DEFAULT_DATA_ROOT = Path.home() / "packetsafari-data"
 APP_SERVICES = {
     "frontend": "frontend-production",
     "backend": "backend-production",
-    "agent-cli-runner": "agent-cli-runner-production",
 }
+# Service -> (Dockerfile, target or None). agent-runner serves the agent-runner and script-sandbox containers.
 APP_DOCKERFILE_SERVICES = {
-    "egress-ironproxy": "configuration/iron-proxy/Dockerfile",
+    "agent-runner": ("backend-go/Dockerfile", "agent-runner"),
+    "egress-proxy": ("configuration/iron-proxy/Dockerfile", None),
 }
 IMAGE_REPOSITORY_PREFIX = "packetsafari"
 INFRA_IMAGES = {
@@ -205,7 +206,7 @@ def build_app_images(app_root: Path, version: str, *, platform: str, wireshark_c
             env=docker_env,
         )
         images[service] = image
-    for service, dockerfile in APP_DOCKERFILE_SERVICES.items():
+    for service, (dockerfile, target) in APP_DOCKERFILE_SERVICES.items():
         image = f"{IMAGE_REPOSITORY_PREFIX}/{service}:{version}"
         print(f"Building {service} image: {image}")
         run(
@@ -216,6 +217,7 @@ def build_app_images(app_root: Path, version: str, *, platform: str, wireshark_c
                 platform,
                 "-f",
                 dockerfile,
+                *(["--target", target] if target else []),
                 "-t",
                 image,
                 ".",
@@ -504,7 +506,7 @@ def main() -> int:
     if args.skip_build:
         images = {
             service: f"{IMAGE_REPOSITORY_PREFIX}/{service}:{version}"
-            for service in APP_SERVICES
+            for service in (*APP_SERVICES, "agent-runner")
         }
         images["worker"] = images["backend"]
     else:

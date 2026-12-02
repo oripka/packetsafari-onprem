@@ -26,12 +26,12 @@ def test_evidence_runner_is_pinned_isolated_and_rollback_compatible(tmp_path, wi
     ])
     services = yaml.safe_load(output.read_text())["services"]
     assert services["worker"]["command"][:2] == ["/bin/bash", "-c"]
-    assert ("agent-cli-runner" in services) is with_runner
-    assert ("agent-cli-runner" in services["worker"]["depends_on"]) is with_runner
+    assert ("script-sandbox" in services) is with_runner
+    assert ("script-sandbox" in services["worker"]["depends_on"]) is with_runner
     assert "packetsafari-agentcli-runtime:/run/packetsafari-cli" in services["worker"]["volumes"]
     assert not any("agentcli" in mount for mount in services["backend"]["volumes"])
     if with_runner:
-        runner = services["agent-cli-runner"]
+        runner = services["script-sandbox"]
         assert runner["image"] == manifest["images"]["agent-cli-runner"]
         assert runner["network_mode"] == "none"
         assert runner["read_only"] is True and runner["init"] is True
@@ -60,8 +60,8 @@ def _write_template(path):
   {{ engine_service }}:
     image: "{{ packet_engine_image }}"
     {{ packet_engine_network_exposure }}
-  egress-ironproxy:
-    image: "{{ egress_ironproxy_image }}"
+  egress-proxy:
+    image: "{{ egress_proxy_image }}"
 """,
         encoding="utf-8",
     )
@@ -304,7 +304,7 @@ def test_onprem_engine_service_image_and_topology_follow_the_release(tmp_path):
     rendered = output_path.read_text(encoding="utf-8")
     assert "\n  packet-gateway:" not in rendered
     engine = rendered.split("\n  packet-engine:", 1)[1].split("\n  audit-forwarder:", 1)[0]
-    worker = rendered.split("\n  worker:", 1)[1].split("\n  agent-cli-runner:", 1)[0]
+    worker = rendered.split("\n  worker:", 1)[1].split("\n  script-sandbox:", 1)[0]
     assert 'image: "repo/packet-engine:1"' in engine
     assert "container_name: packetsafari-packet-engine" in engine
     assert 'PACKETSAFARI_GATEWAY_STANDALONE: "1"' in engine

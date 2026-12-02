@@ -124,7 +124,7 @@ worker_wait
             proxy.docker('exec', runtime.container('backend'), '/usr/bin/env',
                 'PACKETSAFARI_SKIP_SERVICE_INIT=true', 'python3', '/app/scripts/sql_storage_upgrade.py', 'upgrade', 'head')
         proxy.switch(root/'proxy', stack['proxyName'], runtime.container('backend'), gateway=runtime.container('packet-engine'))
-        port = int(runtime.dc('port', 'deployment-proxy', '8080').rsplit(':', 1)[1])
+        port = int(runtime.dc('port', 'proxy', '8080').rsplit(':', 1)[1])
         def poll():
             while not stop.is_set():
                 started, error = time.monotonic(), None
@@ -170,7 +170,7 @@ worker_wait
         assert outcome['status'] == 'draining', outcome
         assert commits == []
         assert all(proxy.inspect(container)['State']['Running'] for container in old.values())
-        port = int(runtime.dc('port', 'deployment-proxy', '8080').rsplit(':', 1)[1])
+        port = int(runtime.dc('port', 'proxy', '8080').rsplit(':', 1)[1])
         with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=3)) as connection:
             connection.request('GET', '/')
             response = connection.getresponse()
@@ -257,7 +257,7 @@ worker_wait
             fleet.ready = original_ready
         assert read(runtime.journal_file)['phase'] == 'starting-workers'
         assert fleet.abort(runtime, timeout=1)['status'] == 'draining'
-        assert proxy.inspect(runtime.container('agent-cli-runner'))['State']['Running']
+        assert proxy.inspect(runtime.container('script-sandbox'))['State']['Running']
         assert fleet.abort(runtime, timeout=60)['status'] == 'rolled_back'
         assert result(abort_tasks[0])['state'] == 'SUCCESS'
         assert read(runtime.stack_file)['active'] == 'backend-green'
@@ -315,7 +315,7 @@ worker_wait
         save(root/'availability.json', samples)
         # This fixture has no customer tasks or storage. Retain stopped containers/logs.
         runtime.dc('stop', '--timeout', '1', *fleet.COHORT,
-                   *[fleet.name(s, 'backend-green') for s in fleet.COHORT], 'deployment-proxy', 'redis', *(['postgres'] if online else []))
+                   *[fleet.name(s, 'backend-green') for s in fleet.COHORT], 'proxy', 'redis', *(['postgres'] if online else []))
 
 
 if __name__ == '__main__':

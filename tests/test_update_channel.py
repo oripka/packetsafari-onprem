@@ -460,7 +460,7 @@ def test_services_with_changed_images_keeps_unchanged_gateway_out():
         }
     }
 
-    assert operations._services_with_changed_images(active, target) == ["frontend", "egress-ironproxy"]
+    assert operations._services_with_changed_images(active, target) == ["frontend", "egress-proxy"]
 
 
 def test_image_retention_blocks_prune_until_history_has_keep_set(monkeypatch, tmp_path):

@@ -88,16 +88,16 @@ and put the authority's root certificate into `<runtime root>/configuration/tls/
 
 ### ACME goes through the egress proxy (opt-in)
 
-App containers have no route out (network isolation, no NAT); only `egress-ironproxy` reaches outside
+App containers have no route out (network isolation, no NAT); only `egress-proxy` reaches outside
 networks. ACME is off by default, so air-gapped installs keep certificate files or an internal CA. With
 `--mode acme`, `packetsafari-ops`:
 
-- allowlists the certificate authority's host in `egress-ironproxy` (the host of `PACKETSAFARI_TLS_ACME_DIRECTORY`,
+- allowlists the certificate authority's host in `egress-proxy` (the host of `PACKETSAFARI_TLS_ACME_DIRECTORY`,
   default `acme-v02.api.letsencrypt.org`), as an `egress-allowlist.production.yaml` entry managed by
   `packetsafari-egress-acme`;
-- renders the frontend on the `egressclients` network with `HTTPS_PROXY=http://egress-ironproxy:10000` and the
+- renders the frontend on the `egressclients` network with `HTTPS_PROXY=http://egress-proxy:10000` and the
   proxy CA at `/etc/packetsafari/egress-proxy/ca.crt` (`PACKETSAFARI_TLS_ACME_PROXY_CA_FILE`), then restarts
-  `egress-ironproxy` and the frontend.
+  `egress-proxy` and the frontend.
 
 `tls disable` or `--mode files` removes the allowlist entry and takes the frontend off `egressclients` again.
 The certificate authority still reaches the server inbound on port 80 (HTTP-01).

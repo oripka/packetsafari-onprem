@@ -37,10 +37,10 @@ Expose only the ports needed for the deployment:
 - `3000/tcp` for the frontend if accessed directly
 - `8080/tcp` for backend health/API if accessed directly
 
-The frontend proxies browser WebSocket traffic from the same-origin `/sharkd`
+The frontend proxies browser WebSocket traffic from the same-origin `/packet-ws`
 path to the internal engine service (`packet-engine`; `packet-gateway` before the
 rename). Do not expose `4448/tcp` publicly. Set
-`NUXT_PUBLIC_SHARKD_WS_URL` only when an exceptional deployment intentionally
+`NUXT_PUBLIC_PACKET_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.
 
@@ -303,7 +303,7 @@ Before promotion, SaaS upgrades run `doctor --profile saas`. The doctor check
 rejects missing `PACKETSAFARI_PUBLIC_BASE_URL`,
 `PACKETSAFARI_PADDLE_WEBHOOK_SECRET`, and missing upstream OpenAI/Paddle API
 keys. Upstream `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, and `PACKETSAFARI_PADDLE_API_KEY` belong in
-`env/ironproxy.env`, which is mounted only into `egress-ironproxy`; the
+`env/ironproxy.env`, which is mounted only into `egress-proxy`; the
 backend/worker runtime env should contain the proxy placeholders instead. The
 doctor then probes backend health/config, frontend `runtime-config.json`, and
 Compose service state. All deployment profiles also verify intelligence updater

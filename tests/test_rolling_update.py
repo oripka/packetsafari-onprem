@@ -22,8 +22,8 @@ def test_compose_retains_public_port_and_isolates_candidate():
     assert config['services']['backend-green']['profiles'] == ['rolling-inactive']
     assert config['services']['backend-green']['ports'] == []
     assert config['services']['backend-green']['networks']['app']['ipv4_address'] == '172.20.0.27'
-    assert config['services']['deployment-proxy']['ports'][0]['published'] == '8080'
-    assert config['services']['frontend']['environment']['NUXT_INTERNAL_API_BASE'] == 'http://deployment-proxy:8080'
+    assert config['services']['proxy']['ports'][0]['published'] == '8080'
+    assert config['services']['frontend']['environment']['NUXT_INTERNAL_API_BASE'] == 'http://proxy:8080'
 
 
 @pytest.fixture
@@ -86,7 +86,7 @@ def test_configuration_fingerprint_detects_env_changes(tmp_path):
 
 
 def test_go_compose_fronts_api_and_points_engine_at_it():
-    base = {'services': {'api': {'image': 'old', 'container_name': 'api',
+    base = {'services': {'app': {'image': 'old', 'container_name': 'app',
             'networks': {'app': {'ipv4_address': '172.20.0.60'}}, 'ports': [], 'environment': {}},
             'backend': {'image': 'python', 'networks': {'app': {'ipv4_address': '172.20.0.20'}}},
             'packet-engine': {'environment': {'PACKETSAFARI_CAPTURE_ACCESS_URL': 'http://backend:80'}}}}
@@ -94,12 +94,12 @@ def test_go_compose_fronts_api_and_points_engine_at_it():
              'proxyImage': 'proxy@sha256:123', 'proxyName': 'proxy', 'ports': [{'target': 8080, 'published': '8080'}]}
     config = rolling.compose_config(base, stack, Path('/private/rolling'))
     services = config['services']
-    assert services['api-green']['image'] == 'new' and services['api-green']['profiles'] == []
-    assert services['api']['profiles'] == ['rolling-inactive']
-    assert services['api-green']['networks']['app']['ipv4_address'] == '172.20.0.63'
-    assert services['api-green']['container_name'] == 'api-green'
+    assert services['app-green']['image'] == 'new' and services['app-green']['profiles'] == []
+    assert services['app']['profiles'] == ['rolling-inactive']
+    assert services['app-green']['networks']['app']['ipv4_address'] == '172.20.0.63'
+    assert services['app-green']['container_name'] == 'app-green'
     assert services['backend'] == base['services']['backend']
-    assert services['packet-engine']['environment']['PACKETSAFARI_CAPTURE_ACCESS_URL'] == 'http://api:8080'
+    assert services['packet-engine']['environment']['PACKETSAFARI_CAPTURE_ACCESS_URL'] == 'http://app:8080'
 
 
 def test_go_schema_reads_version_and_pending_migrations(tmp_path, monkeypatch):
@@ -107,8 +107,8 @@ def test_go_schema_reads_version_and_pending_migrations(tmp_path, monkeypatch):
     calls = []
     output = 'version 0042, go: 0001, 0002\npending 0043_x.sql\n'
     monkeypatch.setattr(rolling.proxy, 'docker', lambda *a, **kw: calls.append(a) or type('R', (), {'stdout': output}))
-    assert instance.go_schema('api-green') == 'version 0042, go: 0001, 0002\npending 0043_x.sql'
-    assert calls == [('exec', 'api-green', '/packetsafari-api', 'migrate', 'status')]
+    assert instance.go_schema('app-green') == 'version 0042, go: 0001, 0002\npending 0043_x.sql'
+    assert calls == [('exec', 'app-green', '/packetsafari-api', 'migrate', 'status')]
     output = 'up to date\n'
     with pytest.raises(RuntimeError, match='no version line'):
-        instance.go_schema('api')
+        instance.go_schema('app')
