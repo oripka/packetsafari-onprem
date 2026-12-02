@@ -163,6 +163,12 @@ def configuration(stack, directory):
             service['ports'] = []
             (service.get('networks') or {}).pop('edge', None)
             service['depends_on'] = {}
+            if (serving['mode'] == 'go' and logical == serving['service']
+                    and serving['init'] in base['services']):
+                # The one-shot init (api-init) must stay a completed dependency of the front: otherwise
+                # `compose up --wait` reports its normal exit as a failure. Python's init stays reachable through
+                # backend's own base dependencies, which compose keeps for the shared init service.
+                service['depends_on'] = {serving['init']: {'condition': 'service_completed_successfully'}}
             if green and logical in GREEN_IP:
                 for network in service['networks'].values():
                     if isinstance(network, dict) and 'ipv4_address' in network:
