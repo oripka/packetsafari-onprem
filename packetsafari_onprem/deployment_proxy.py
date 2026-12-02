@@ -131,6 +131,8 @@ http {{
         if ($ingress_scheme = "") {{ return 400; }}
         if ($missing_client = 1) {{ return 400; }}
         if ($remote_addr = $unresolved_client) {{ return 400; }}
+        # Engine-internal routes (signed capture-access check) are never public; the engine calls the app directly.
+        location ^~ /internal/ {{ return 404; }}
         location / {{ {route} }}
     }}
     server {{
