@@ -164,7 +164,7 @@ routing but interrupts live connections. This single-host setup is not HA.
 
 Host activation is opt-in. Local tests do not qualify the live CloudFront path;
 verify the origin peer and public routes during first adoption.
-It requires the signed installed manifest to include `images.deployment-proxy`
+It requires the signed installed manifest to include `images.proxy` (`images.deployment-proxy` in releases before the 2 Dec 2026 rename)
 with a registry digest, the image-derived runtime contract, warm-drain worker
 support and the internal (network-isolated) app network. Existing SaaS hosts
 use one explicitly interrupting, resumable command to install these prerequisites
@@ -350,7 +350,7 @@ same way. The doctor check is now named `packet_engine`.
 
 From 1 Dec 2026 the template has no `egress-dns` and no `egress-firewall`. The app network
 `packetsafari` is `internal: true` (no route out), `egressclients` (internal) connects
-`egress-ironproxy` with backend and worker, `egressmon` is the proxy's only outside network,
+`egress-proxy` with backend and worker, `egressmon` is the proxy's only outside network,
 and only the frontend and the deployment proxy publish host ports; they also join `edge`, which
 has no NAT. Backend, engine service, PostgreSQL and Redis publish nothing. Proxy activation therefore
 no longer takes the backend's or the engine's published port: the deployment proxy publishes 8080 and

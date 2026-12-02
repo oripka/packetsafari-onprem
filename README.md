@@ -266,7 +266,7 @@ explicitly select `unrestricted`; proxy-routed HTTP(S) traffic still traverses
 IronProxy and remains logged, but destinations outside the allowlist are
 permitted and recorded as warnings. Direct arbitrary-protocol egress remains
 impossible: app containers sit only on internal Docker networks, and only
-`egress-ironproxy` has a route out. Select `allowlist` to restore default-deny
+`egress-proxy` has a route out. Select `allowlist` to restore default-deny
 enforcement. The selected mode is retained across upgrades. SaaS deployments
 cannot select unrestricted mode.
 
@@ -303,7 +303,7 @@ The installed wrapper is written to `/opt/packetsafari/bin/packetsafari-ops` dur
   to their command-line equivalents.
 - Deployment rendering fingerprints IronProxy's generated startup policy. If
   the effective allowlist changes, the transaction stops and starts
-  `egress-ironproxy` so the running in-memory policy matches the promoted file;
+  `egress-proxy` so the running in-memory policy matches the promoted file;
   the final update receipt reports the configuration reload.
 - Cockpit configuration and onboarding views never print managed runtime
   secret values. Password entry is masked, signed URL query strings are
