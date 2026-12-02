@@ -11,11 +11,14 @@ from packetsafari_onprem.storage import render_volume_block  # noqa: E402
 from packetsafari_onprem.compose_defaults import (  # noqa: E402
     ENGINE_SERVICE,
     LEGACY_ENGINE_SERVICE,
+    GO_SERVICES,
+    PYTHON_ONLY_SERVICES,
     REDIS_PLAIN_IMAGE,
     REDIS_STACK_IMAGE,
     engine_release,
     engine_service_runs_rust,
     redis_command,
+    release_runs_go,
 )
 
 
@@ -74,14 +77,14 @@ def acme_enabled(runtime_env: dict[str, str]) -> bool:
     return str(runtime_env.get("PACKETSAFARI_TLS_MODE") or "").strip().lower() == "acme"
 
 
-def _frontend_acme_values(runtime_env: dict[str, str]) -> dict[str, str]:
+def _frontend_acme_values(runtime_env: dict[str, str], go: bool = False) -> dict[str, str]:
     if not acme_enabled(runtime_env):
         return {"frontend_acme_environment": "", "frontend_acme_volume": "", "frontend_acme_network": ""}
     return {
         "frontend_acme_environment": (
             '      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"\n'
             '      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"\n'
-            '      NO_PROXY: "localhost,127.0.0.1,::1,backend,agent-stream-gateway,packet-engine,packet-gateway,.svc.packetsafari.internal,172.20.0.0/24"\n'
+            f'      NO_PROXY: "localhost,127.0.0.1,::1,{"api" if go else "backend,agent-stream-gateway"},packet-engine,packet-gateway,.svc.packetsafari.internal,172.20.0.0/24"\n'
             "      PACKETSAFARI_TLS_ACME_PROXY_CA_FILE: /etc/packetsafari/egress-proxy/ca.crt"
         ),
         "frontend_acme_volume": "      - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro",
@@ -109,7 +112,7 @@ _RUST_ENGINE_PROCESS = {
 }
 
 
-def _engine_topology(engine_service: str, rust: bool = False) -> dict[str, str]:
+def _engine_topology(engine_service: str, rust: bool = False, capture_access_url: str = "http://backend:80") -> dict[str, str]:
     """Service settings that differ between a release after the rename (standalone
     engine service, worker forwards to it) and one before it (unchanged topology).
     `rust`: the packet-engine image runs `packet-engine gateway` instead of the Python
@@ -135,14 +138,14 @@ def _engine_topology(engine_service: str, rust: bool = False) -> dict[str, str]:
         "worker_engine_dependency": f"      {ENGINE_SERVICE}:\n        condition: service_healthy",
         "engine_environment": (
             "      # No backend package and no database. Capture access is checked\n"
-            "      # with the backend over signed HTTP.\n"
-            '      PACKETSAFARI_CAPTURE_ACCESS_URL: "http://backend:80"'
+            "      # with the front (backend or Go api) over signed HTTP.\n"
+            f'      PACKETSAFARI_CAPTURE_ACCESS_URL: "{capture_access_url}"'
         ) if rust else (
             _PYTHON_ENGINE_ENVIRONMENT
             + "      # Standalone: no backend package and no database. Capture access is checked\n"
             "      # with the backend over signed HTTP.\n"
             '      PACKETSAFARI_GATEWAY_STANDALONE: "1"\n'
-            '      PACKETSAFARI_CAPTURE_ACCESS_URL: "http://backend:80"'
+            f'      PACKETSAFARI_CAPTURE_ACCESS_URL: "{capture_access_url}"'
         ),
         **(_RUST_ENGINE_PROCESS if rust else _PYTHON_ENGINE_PROCESS),
         "engine_postgres_dependency": "",
@@ -154,6 +157,43 @@ def _engine_topology(engine_service: str, rust: bool = False) -> dict[str, str]:
             f"          - {LEGACY_ENGINE_SERVICE}"
         ),
     }
+
+
+_PYTHON_FRONT_DEPENDENCIES = (
+    "      backend:\n        condition: service_started\n"
+    "      agent-stream-gateway:\n        condition: service_healthy"
+)
+_GO_FRONT_DEPENDENCIES = "      api:\n        condition: service_healthy"
+# Postgres connections: api (20) + go-worker (16) per generation, two generations during
+# a generation update, plus psql/maintenance headroom.
+_GO_POSTGRES_COMMAND = '    command: ["postgres", "-c", "max_connections=200"]'
+
+
+def _service_set_values(go: bool) -> dict[str, str]:
+    """Template values that differ between the Go set and the Python set."""
+    if go:
+        return {
+            # The frontend's server-side /api proxy defaults to http://backend.
+            "frontend_front_environment": '      NUXT_INTERNAL_API_BASE: "http://api:8080"',
+            "frontend_front_dependencies": _GO_FRONT_DEPENDENCIES,
+            "postgres_command": _GO_POSTGRES_COMMAND,
+        }
+    return {
+        "frontend_front_environment": "",
+        "frontend_front_dependencies": _PYTHON_FRONT_DEPENDENCIES,
+        "postgres_command": "",
+    }
+
+
+def _select_service_set(compose_text: str, go: bool) -> str:
+    """Keep only the services of the release's set (Go or Python)."""
+    if go:
+        for service in (*PYTHON_ONLY_SERVICES, "storage-init"):
+            compose_text = _remove_service_block(compose_text, service)
+        return compose_text.replace("\n  storage-init-go:\n", "\n  storage-init:\n", 1)
+    for service in (*GO_SERVICES, "storage-init-go"):
+        compose_text = _remove_service_block(compose_text, service)
+    return compose_text
 
 
 def _remove_service_block(compose_text: str, service: str) -> str:
@@ -192,8 +232,13 @@ def main(argv: list[str] | None = None) -> int:
     agent_cli_image = image_ref(images, "agent-cli-runner")
     try:
         engine_service, engine_image = engine_release(manifest)
+        go = release_runs_go(manifest)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    rust_engine = engine_service_runs_rust(manifest, engine_service)
+    if go and not rust_engine:
+        raise SystemExit("A Go release needs the Rust engine service (packet-engine image, `packet-engine gateway`); "
+                         "this manifest's engine would run the Python service, which the Go set does not carry.")
     values = {
         "frontend_image": image_ref(images, "frontend"),
         "backend_image": backend_image,
@@ -203,7 +248,12 @@ def main(argv: list[str] | None = None) -> int:
         # own engine image ran it from the worker image (compose_defaults.engine_release).
         "engine_service": engine_service,
         "packet_engine_image": engine_image,
-        **_engine_topology(engine_service, engine_service_runs_rust(manifest, engine_service)),
+        **_engine_topology(engine_service, rust_engine,
+                           "http://api:8080" if go else "http://backend:80"),
+        "api_image": image_ref(images, "api"),
+        "go_worker_image": image_ref(images, "go-worker"),
+        "agent_harness_runner_image": image_ref(images, "agent-harness-runner"),
+        **_service_set_values(go),
         "agent_cli_runner_image": agent_cli_image,
         "agent_cli_runner_dependency": (
             "      agent-cli-runner:\n        condition: service_healthy" if agent_cli_image else ""
@@ -217,8 +267,9 @@ def main(argv: list[str] | None = None) -> int:
         "host_runtime_root": args.host_runtime_root,
         "container_runtime_root": args.container_runtime_root,
         "packet_engine_network_exposure": _packet_engine_network_exposure(manifest, args.profile),
-        **_frontend_acme_values(_runtime_env(args.runtime_env_path)),
-        "volume_definitions": render_volume_block(Path(args.data_root) if str(args.data_root or "").strip() else None),
+        **_frontend_acme_values(_runtime_env(args.runtime_env_path), go),
+        "volume_definitions": render_volume_block(Path(args.data_root) if str(args.data_root or "").strip() else None,
+                                                  go=go),
         "redis_command": redis_command(args.profile),
         "worker_supervisor_init": (
             "source /app/scripts/worker_supervisor.sh" if (manifest.get('runtimeContract') or {}).get('workerDrainVersion') == 1 else
@@ -228,6 +279,12 @@ def main(argv: list[str] | None = None) -> int:
             'wait -n "$${PIDS[@]}"; EXIT_CODE=$$?; shutdown; wait || true; exit "$$EXIT_CODE"'),
     }
     required_image_keys = [
+        "api_image",
+        "go_worker_image",
+        "agent_harness_runner_image",
+        "postgres_image",
+        "egress_ironproxy_image",
+    ] if go else [
         "backend_image",
         "worker_image",
         "redis_image",
@@ -241,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Manifest missing required image entries: {', '.join(missing)}")
     for key, value in values.items():
         template = template.replace(f"{{{{ {key} }}}}", str(value))
+    template = _select_service_set(template, go)
     if _omit_frontend(manifest, args.profile):
         template = _remove_service_block(template, "frontend")
     # Historical signed manifests predate Packet Lab. Preserve their rollback

@@ -124,6 +124,28 @@ PYTHON_FRONT = {"mode": "python", "service": "backend", "worker": "worker", "ini
 GO_FRONT = {"mode": "go", "service": "api", "worker": "go-worker", "init": "api-init", "port": 8080,
             "healthPath": "/healthz", "greenIp": "172.20.0.63", "drainMarker": False}
 GO_SERVICES = ("api", "api-init", "go-worker", "agent-harness-runner")
+# Release manifest image keys of the Go set (api-init runs the api image with `init`).
+GO_IMAGE_KEYS = ("api", "go-worker", "agent-harness-runner")
+# Services only the Python set renders; the Go set has no Redis, no Celery worker and
+# no separate stream gateway.
+PYTHON_ONLY_SERVICES = ("backend", "worker", "agent-stream-gateway", "redis")
+
+
+def release_runs_go(manifest: dict) -> bool:
+    """True when a release manifest carries the Go service set (api, go-worker, agent-harness-runner).
+
+    Signed releases from before the Go cut-over name no "api" image and keep the Python
+    set, so a rollback to one renders exactly what it shipped with. A manifest naming only
+    part of the Go set is malformed and refused.
+    """
+    images = manifest.get("images") if isinstance(manifest, dict) and isinstance(manifest.get("images"), dict) else {}
+    present = [key for key in GO_IMAGE_KEYS if _manifest_image(images, key)]
+    if not present:
+        return False
+    missing = [key for key in GO_IMAGE_KEYS if key not in present]
+    if missing:
+        raise ValueError("Release manifest names part of the Go service set; missing image entries: " + ", ".join(missing))
+    return True
 
 
 def front(services) -> dict:

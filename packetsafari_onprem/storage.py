@@ -32,9 +32,15 @@ VOLUME_DIRECTORIES: dict[str, tuple[str, str, str, str]] = {
     "packetsafari-codexruntime": ("codex", "backend", "/var/lib/packetsafari/codex", "Agent runtime state and provider login"),
     "packetsafari-agentcli-runtime": ("agent-cli/runtime", "worker", "/run/packetsafari-cli", "Agent CLI socket (transient)"),
     "packetsafari-agentcli-workspaces": ("agent-cli/workspaces", "agent-cli-runner", "/workspaces", "Agent CLI workspaces"),
+    "packetsafari-agent-harness-runtime": ("agent-harness/runtime", "agent-harness-runner", "/run/packetsafari-harness", "Agent harness runner socket (transient, Go set)"),
     "packetsafari-egress-proxy-certs": ("egress/certs", "egress-ironproxy", "/var/lib/packetsafari/egress-proxy", "egress proxy certificates"),
     "packetsafari-egress-monitor": ("egress/monitor", "egress-ironproxy", "/var/log/packetsafari/iron-proxy", "egress proxy log"),
 }
+
+# Volumes only one service set uses. The Go set has no Redis; the Python set has no
+# agent harness runner. Each set's compose file declares only its own volumes.
+PYTHON_ONLY_VOLUMES = ("packetsafari-redis",)
+GO_ONLY_VOLUMES = ("packetsafari-agent-harness-runtime",)
 
 # Subdirectories copied into the "data-extra.tar" backup artifact in addition
 # to the PostgreSQL dump and the storage tar.  Redis and the CLI socket are
@@ -103,10 +109,13 @@ def ensure_data_directories(data_root: Path) -> list[Path]:
     return created
 
 
-def render_volume_block(data_root: Path | None) -> str:
-    """The ``volumes:`` block of the compose file for the active layout."""
+def render_volume_block(data_root: Path | None, *, go: bool = False) -> str:
+    """The ``volumes:`` block of the compose file for the active layout and service set."""
     lines = ["volumes:"]
+    skipped = PYTHON_ONLY_VOLUMES if go else GO_ONLY_VOLUMES
     for name in VOLUME_DIRECTORIES:
+        if name in skipped:
+            continue
         if data_root is None:
             lines.append(f"  {name}:")
             continue
@@ -234,7 +243,7 @@ def describe(state_dir: Path, *, runtime_root: Path, backup_dir: Path) -> dict:
         ),
         "backupAdvice": [
             "`packetsafari-ops backup` writes a PostgreSQL dump, a tar of storage/ and a tar of codex/, egress/certs and agent-cli/workspaces.",
-            "redis/ and agent-cli/runtime are rebuilt by the application and are not backed up.",
+            "redis/, agent-cli/runtime and agent-harness/runtime are rebuilt by the application and are not backed up.",
             f"Also keep a copy of {runtime_root}/env, {runtime_root}/state and {runtime_root}/configuration; they hold secrets and the license.",
         ],
     }

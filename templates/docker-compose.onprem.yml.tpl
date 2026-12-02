@@ -40,6 +40,7 @@ services:
     environment:
       NUXT_PUBLIC_API_BASE: "${NUXT_PUBLIC_API_BASE:-/api/v2/}"
       NUXT_PUBLIC_SHARKD_WS_URL: "${NUXT_PUBLIC_SHARKD_WS_URL:-}"
+{{ frontend_front_environment }}
 {{ frontend_acme_environment }}
     # TLS in this container (PACKETSAFARI_TLS_MODE=files|acme in the runtime env, docs/tls.md): set
     # PACKETSAFARI_TLS_HTTP_PUBLISH=80 and PACKETSAFARI_TLS_HTTPS_PUBLISH=443 to publish it, and
@@ -54,10 +55,7 @@ services:
       - "{{ host_runtime_root }}/state/acme:/var/lib/packetsafari-acme"
 {{ frontend_acme_volume }}
     depends_on:
-      backend:
-        condition: service_started
-      agent-stream-gateway:
-        condition: service_healthy
+{{ frontend_front_dependencies }}
       {{ engine_service }}:
         condition: service_healthy
     networks:
@@ -94,6 +92,51 @@ services:
     networks:
       packetsafari:
         ipv4_address: 172.20.0.24
+
+  storage-init-go:
+    # Go set: rendered as "storage-init" in place of the block above (scripts/render_compose.py).
+    # Directory setup only, like setvolumepermissions.sh in the Python set: create the storage
+    # directories, give them to the app user (backendu 4242, backendg 4141) and repair ownership
+    # in the bounded runtime trees. The Go images have no shell, so it runs in the postgres
+    # image (sh, find, chown). The embedded security content is activated by api-init
+    # (`packetsafari-api init`, D23). Not ported: the capture-probe release seed (probe off in builds).
+    image: "{{ postgres_image }}"
+    container_name: packetsafari-storage-init
+    user: "0:0"
+    restart: "no"
+    logging: *packetsafari-journald-logging
+    environment:
+      PACKETSAFARI_STORAGE_SUBDIRS: "upload upload/archive colorrules temporary avatars uploadchunk capture-agent anoncap agent-visual-reports admin intelligence intelligence/ja4 intelligence/suricata intelligence/suricata/rules intelligence/suricata/update runtime logs analysis analysis/runtime analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine onprem onprem/state onprem/env onprem/secrets"
+      PACKETSAFARI_STORAGE_REPAIR_SUBDIRS: "uploadchunk upload/archive capture-agent anoncap agent-visual-reports intelligence analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine"
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        prepare() {
+          root="$$1"; subdirs="$$2"; repair="$$3"
+          for d in "" $$subdirs; do
+            mkdir -p "$$root/$$d"
+            chown 4242:4141 "$$root/$$d"
+            chmod u+rwx,g+rwx "$$root/$$d"
+          done
+          for d in $$repair; do
+            case "$$d" in /*|*..*) echo "Invalid storage repair subdirectory: $$d" >&2; exit 1 ;; esac
+            if [ -d "$$root/$$d" ]; then
+              find "$$root/$$d" -xdev \( ! -uid 4242 -o ! -gid 4141 \) -exec chown -h 4242:4141 {} +
+            fi
+          done
+        }
+        prepare /storage "$$PACKETSAFARI_STORAGE_SUBDIRS" "$$PACKETSAFARI_STORAGE_REPAIR_SUBDIRS"
+        prepare /var/lib/packetsafari/codex "sqlite" "."
+        # agent-harness-runner (4242) creates its socket here; a new named volume is root-owned.
+        prepare /run/packetsafari-harness "" "."
+        # The embedded security content is activated by api-init (`packetsafari-api init`, D23).
+    volumes:
+      - packetsafari-storage:/storage
+      - packetsafari-codexruntime:/var/lib/packetsafari/codex
+      - packetsafari-agent-harness-runtime:/run/packetsafari-harness
+      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
+    network_mode: none
 
   agent-stream-gateway:
     image: "{{ agent_stream_gateway_image }}"
@@ -395,11 +438,263 @@ services:
       retries: 15
       start_period: 2s
 
+  api-init:
+    # Go set (releases whose manifest names api, go-worker and agent-harness-runner images;
+    # compose_defaults.release_runs_go). The Python set's backend, worker,
+    # agent-stream-gateway and redis are not rendered for such a release, and these four
+    # services are not rendered for a Python release. The Go images (FROM scratch) have no
+    # shell or Python: health checks use the binaries' own `health` modes.
+    image: "{{ api_image }}"
+    container_name: packetsafari-api-init
+    # Same ids as the app users of the Python set (backendu 4242, backendg 4141).
+    user: "4242:4141"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    logging: *packetsafari-journald-logging
+    env_file:
+      - "{{ runtime_env_path }}"
+    # Apply pending migrations, write the seed rows, create the storage tree and activate the
+    # embedded signed security-content pack (D23; replaces the Python bootstrap). storage-init
+    # repairs ownership of existing volumes first.
+    command: ["init"]
+    volumes:
+      - packetsafari-storage:/storage
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    networks:
+      packetsafari:
+        ipv4_address: 172.20.0.62
+
+  api:
+    image: "{{ api_image }}"
+    container_name: packetsafari-api
+    user: "4242:4141"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: always
+    stop_grace_period: 15s
+    logging: *packetsafari-journald-logging
+    env_file:
+      - "{{ runtime_env_path }}"
+    environment:
+      PACKETSAFARI_GO_LISTEN: ":8080"
+      # api + go-worker (+ a green copy during a generation update) stay under postgres max_connections (200).
+      PACKETSAFARI_GO_POSTGRES_MAX_CONNS: "${PACKETSAFARI_GO_POSTGRES_MAX_CONNS:-20}"
+      # Runtime store in Postgres (go_runtime schema): no Redis in the Go set.
+      PACKETSAFARI_GO_RUNTIME_STORE: postgres
+      # Every job on the Go worker; api and go-worker must carry the same value.
+      PACKETSAFARI_GO_WORKER_TASKS: all
+      PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"
+      # The Go images have no packet engine: engine requests run on the engine service.
+      PACKETSAFARI_ENGINE_REMOTE_URL: "http://{{ engine_service }}:8092"
+      STORAGE_ROOT: /storage
+      PACKETSAFARI_STORAGE_EXTERNAL_DIR: /storage
+      PACKETSAFARI_CODEX_HOME: /var/lib/packetsafari/codex
+      PACKETSAFARI_NATIVE_BULK_ANALYSIS_OUTPUT_ROOT: /storage/analysis/runtime
+      AI_AGENT_STREAM_TICKET_SECRET: "${AI_AGENT_STREAM_TICKET_SECRET:?required}"
+      AI_AGENT_STREAM_TICKET_TTL_SECONDS: "${AI_AGENT_STREAM_TICKET_TTL_SECONDS:-30}"
+      APP_BASE_URL: "${APP_BASE_URL:-}"
+      NEWSLETTER_FROM_EMAIL: "${NEWSLETTER_FROM_EMAIL:-contact@packetsafari.com}"
+      NEWSLETTER_FROM_NAME: "${NEWSLETTER_FROM_NAME:-PacketSafari}"
+      AWS_ACCESS_KEY_ID: "${PACKETSAFARI_PROXY_TOKEN_AWS_ACCESS_KEY_ID:-ps_proxy_aws_access_key_id}"
+      AWS_SECRET_ACCESS_KEY: "${PACKETSAFARI_PROXY_TOKEN_AWS_SECRET_ACCESS_KEY:-ps_proxy_aws_secret_access_key}"
+      PACKETSAFARI_EGRESS_PROFILE: production
+      PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,api,go-worker,postgres,packet-engine,packet-gateway,storage-init,egress-ironproxy,.svc.packetsafari.internal,172.20.0.0/24}"
+      SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
+      REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
+      CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
+    expose:
+      - "8080"
+    healthcheck:
+      # GET /healthz on PACKETSAFARI_GO_LISTEN, exit 0/1.
+      test: ["CMD", "/packetsafari-api", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    tmpfs:
+      - /tmp
+    volumes:
+      - packetsafari-storage:/storage
+      - packetsafari-agentcli-runtime:/run/packetsafari-cli:ro
+      - packetsafari-codexruntime:/var/lib/packetsafari/codex:ro
+      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
+      - "{{ host_runtime_root }}/configuration/iron-proxy:/app/configuration/iron-proxy"
+      - "{{ host_runtime_root }}/configuration/egress-allowlist.production.yaml:/app/configuration/egress-allowlist.production.yaml"
+      - "{{ host_runtime_root }}/configuration/approved-ai-egress-hosts.json:/app/configuration/approved-ai-egress-hosts.json"
+      - "{{ host_runtime_root }}/configuration/approved-identity-egress-hosts.json:/app/configuration/approved-identity-egress-hosts.json"
+      - "{{ host_runtime_root }}/configuration/approved-intelligence-egress-hosts.json:/app/configuration/approved-intelligence-egress-hosts.json"
+      - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+      api-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      egress-ironproxy:
+        condition: service_healthy
+      {{ engine_service }}:
+        condition: service_healthy
+    networks:
+      packetsafari:
+        ipv4_address: 172.20.0.60
+      egressclients: {}
+
+  # Runs the Codex and Claude Code CLIs for go-worker, outside the process that holds the
+  # database credentials and app secrets: each CLI in its own bwrap sandbox (user
+  # namespace). Only the egress network; the seccomp profile is the Docker default plus
+  # mount/umount2/pivot_root and namespace-limited clone/unshare (no seccomp=unconfined).
+  agent-harness-runner:
+    image: "{{ agent_harness_runner_image }}"
+    container_name: packetsafari-agent-harness-runner
+    user: "4242:4141"
+    init: true
+    read_only: true
+    restart: always
+    stop_grace_period: 130s
+    logging: *packetsafari-journald-logging
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - "seccomp={{ host_runtime_root }}/configuration/security/agent-harness-runner-seccomp.json"
+      # /proc/sys is unmasked for the per-run sandboxes, so nothing in this container may be root.
+      - systempaths=unconfined
+      - apparmor=unconfined
+    pids_limit: 256
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    environment:
+      PACKETSAFARI_RUNNER_PROCESS_ROOTS: /var/lib/packetsafari/codex
+      PACKETSAFARI_RUNNER_MAX_PROCESSES: "${PACKETSAFARI_RUNNER_MAX_PROCESSES:-4}"
+      PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      NO_PROXY: "localhost,127.0.0.1,::1"
+      SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
+      NODE_EXTRA_CA_CERTS: /etc/packetsafari/egress-proxy/ca.crt
+    volumes:
+      - packetsafari-codexruntime:/var/lib/packetsafari/codex
+      - packetsafari-agent-harness-runtime:/run/packetsafari-harness
+      - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro
+    healthcheck:
+      test: ["CMD", "/agent-runner", "--health", "--socket", "/run/packetsafari-harness/runner.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+      egress-ironproxy:
+        condition: service_healthy
+    networks:
+      egressclients: {}
+
+  go-worker:
+    image: "{{ go_worker_image }}"
+    container_name: packetsafari-go-worker
+    user: "4242:4141"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: always
+    # Jobs get PACKETSAFARI_GO_WORKER_SHUTDOWN_GRACE_SECONDS (120 s) plus 15 s to cancel.
+    stop_grace_period: 150s
+    logging: *packetsafari-journald-logging
+    env_file:
+      - "{{ runtime_env_path }}"
+    environment:
+      PACKETSAFARI_GO_WORKER_LISTEN: ":8081"
+      # CLIs run in agent-harness-runner, never in this container.
+      PACKETSAFARI_AGENT_HARNESS_PROCESS: runner
+      # Claude Code gets only these placeholder AWS keys; the egress proxy injects the real ones.
+      PACKETSAFARI_CLAUDE_AWS_ACCESS_KEY_ID: "${PACKETSAFARI_PROXY_TOKEN_AWS_ACCESS_KEY_ID:-ps_proxy_aws_access_key_id}"
+      PACKETSAFARI_CLAUDE_AWS_SECRET_ACCESS_KEY: "${PACKETSAFARI_PROXY_TOKEN_AWS_SECRET_ACCESS_KEY:-ps_proxy_aws_secret_access_key}"
+      # Cache, broker, locks and jobs share this pool in the Postgres runtime store.
+      PACKETSAFARI_GO_WORKER_POSTGRES_MAX_CONNS: "${PACKETSAFARI_GO_WORKER_POSTGRES_MAX_CONNS:-16}"
+      # Runtime store in Postgres (go_runtime schema): no Redis in the Go set.
+      PACKETSAFARI_GO_RUNTIME_STORE: postgres
+      # Every job on the Go worker; api and go-worker must carry the same value.
+      PACKETSAFARI_GO_WORKER_TASKS: all
+      PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"
+      # The Go images have no packet engine: engine requests run on the engine service.
+      PACKETSAFARI_ENGINE_REMOTE_URL: "http://{{ engine_service }}:8092"
+      STORAGE_ROOT: /storage
+      PACKETSAFARI_STORAGE_EXTERNAL_DIR: /storage
+      PACKETSAFARI_CODEX_HOME: /var/lib/packetsafari/codex
+      PACKETSAFARI_NATIVE_BULK_ANALYSIS_OUTPUT_ROOT: /storage/analysis/runtime
+      AI_AGENT_STREAM_TICKET_SECRET: "${AI_AGENT_STREAM_TICKET_SECRET:?required}"
+      AI_AGENT_STREAM_TICKET_TTL_SECONDS: "${AI_AGENT_STREAM_TICKET_TTL_SECONDS:-30}"
+      APP_BASE_URL: "${APP_BASE_URL:-}"
+      NEWSLETTER_FROM_EMAIL: "${NEWSLETTER_FROM_EMAIL:-contact@packetsafari.com}"
+      NEWSLETTER_FROM_NAME: "${NEWSLETTER_FROM_NAME:-PacketSafari}"
+      AWS_ACCESS_KEY_ID: "${PACKETSAFARI_PROXY_TOKEN_AWS_ACCESS_KEY_ID:-ps_proxy_aws_access_key_id}"
+      AWS_SECRET_ACCESS_KEY: "${PACKETSAFARI_PROXY_TOKEN_AWS_SECRET_ACCESS_KEY:-ps_proxy_aws_secret_access_key}"
+      PACKETSAFARI_EGRESS_PROFILE: production
+      PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-ironproxy:10000}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,api,go-worker,postgres,packet-engine,packet-gateway,storage-init,egress-ironproxy,.svc.packetsafari.internal,172.20.0.0/24}"
+      SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
+      REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
+      CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
+    expose:
+      - "8081"
+    healthcheck:
+      # GET /healthz on :8081, exit 0/1.
+      test: ["CMD", "/packetsafari-worker", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    tmpfs:
+      - /tmp
+    volumes:
+      - packetsafari-storage:/storage
+      - packetsafari-agentcli-runtime:/run/packetsafari-cli:ro
+      - packetsafari-codexruntime:/var/lib/packetsafari/codex
+      - packetsafari-agent-harness-runtime:/run/packetsafari-harness
+      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
+      - "{{ host_runtime_root }}/configuration/iron-proxy:/app/configuration/iron-proxy"
+      - "{{ host_runtime_root }}/configuration/egress-allowlist.production.yaml:/app/configuration/egress-allowlist.production.yaml"
+      - "{{ host_runtime_root }}/configuration/approved-ai-egress-hosts.json:/app/configuration/approved-ai-egress-hosts.json"
+      - "{{ host_runtime_root }}/configuration/approved-identity-egress-hosts.json:/app/configuration/approved-identity-egress-hosts.json"
+      - "{{ host_runtime_root }}/configuration/approved-intelligence-egress-hosts.json:/app/configuration/approved-intelligence-egress-hosts.json"
+      - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro
+    depends_on:
+{{ agent_cli_runner_dependency }}
+      storage-init:
+        condition: service_completed_successfully
+      api-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      egress-ironproxy:
+        condition: service_healthy
+      {{ engine_service }}:
+        condition: service_healthy
+      agent-harness-runner:
+        condition: service_healthy
+    networks:
+      packetsafari:
+        ipv4_address: 172.20.0.61
+      egressclients: {}
+
   postgres:
     image: "{{ postgres_image }}"
     container_name: packetsafari-postgres
     restart: always
     logging: *packetsafari-journald-logging
+{{ postgres_command }}
     env_file:
       - "{{ runtime_env_path }}"
     environment:

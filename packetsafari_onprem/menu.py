@@ -1027,7 +1027,7 @@ def _show_initial_admin(ctx: MenuContext) -> None:
     _terminal_header("Initial Administrator", ctx)
     email = input("Initial admin email [admin@example.com]: ").strip() or "admin@example.com"
     print()
-    print(show_initial_admin_command(email=email))
+    print(show_initial_admin_command(email=email, layout=runtime_layout(ctx.runtime_root, ctx.container_runtime_root)))
     _pause()
 
 

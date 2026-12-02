@@ -741,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "iam":
         if args.action == "show-initial-admin-command":
-            print(show_initial_admin_command(email=args.email))
+            print(show_initial_admin_command(email=args.email, layout=runtime_layout(args.runtime_root, args.container_runtime_root)))
             return 0
         if not args.username or not args.password:
             parser.error("iam set-password requires --username and --password")

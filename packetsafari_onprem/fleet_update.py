@@ -12,7 +12,8 @@ import shutil
 
 from . import deployment_proxy as proxy
 from . import workload_drain
-from .compose_defaults import ENGINE_SERVICE, GO_SERVICES, LEGACY_ENGINE_SERVICE, engine_release, engine_service_in, front
+from .compose_defaults import (ENGINE_SERVICE, GO_SERVICES, LEGACY_ENGINE_SERVICE, engine_release, engine_service_in, front,
+                               release_runs_go)
 from .schema_upgrade import plan as schema_plan
 from .rolling_update import read, save, compose_config
 
@@ -23,6 +24,8 @@ GO_COHORT = ('api', 'go-worker', 'agent-harness-runner', 'agent-cli-runner', ENG
 GREEN_IP = {'backend': '172.20.0.27', 'worker': '172.20.0.28',
             'agent-stream-gateway': '172.20.0.29', ENGINE_SERVICE: '172.20.0.31', LEGACY_ENGINE_SERVICE: '172.20.0.31',
             'api': '172.20.0.63', 'go-worker': '172.20.0.64', 'agent-harness-runner': '172.20.0.65'}
+SET_SWITCH_NEEDS_MAINTENANCE = ('The release switches between the Python service set (backend, worker, Redis) and the Go set '
+                                '(api, go-worker); that needs maintenance (--maintenance)')
 RENAME_NEEDS_MAINTENANCE = ('The engine service is renamed from packet-gateway to packet-engine (or back); its settings '
                             'and the worker change with it, so this update needs maintenance (--maintenance)')
 
@@ -59,13 +62,18 @@ def release_images(current, target, backup_mode):
     engine = engine_release(target)[0]
     if engine_release(current, strict=False)[0] != engine:
         raise ValueError(RENAME_NEEDS_MAINTENANCE)
-    names = cohort({engine})
+    go = release_runs_go(target)
+    if release_runs_go(current) != go:
+        raise ValueError(SET_SWITCH_NEEDS_MAINTENANCE)
+    # cohort() picks the Go members when the service names include the Go front (api).
+    names = cohort({engine, 'api'} if go else {engine})
     before = {k: image_ref(v) for k, v in current['images'].items()}
     after = {k: image_ref(v) for k, v in target['images'].items()}
     for key in set(before) | set(after):
         if key not in names and before.get(key) != after.get(key):
             raise ValueError(f'{key} image changed; no qualified overlap/drain contract')
-    after.setdefault('agent-stream-gateway', after.get('backend'))
+    if not go:
+        after.setdefault('agent-stream-gateway', after.get('backend'))
     for key in names:
         if not re.fullmatch(r'.+@sha256:[a-f0-9]{64}', str(after.get(key, ''))):
             raise ValueError(f'{key} must be present and pinned by digest')
@@ -87,13 +95,19 @@ def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proo
     if not recorded or fingerprints([Path(path) for path in recorded]) != recorded:
         raise ValueError('Frozen runtime configuration changed; explicit maintenance reconciliation required')
     target = copy.deepcopy(stack['fleetBases'][stack['active']])
-    if front(target)['mode'] != 'python':
-        raise ValueError('Signed releases do not yet carry the Go service set; use maintenance')
+    go = front(target)['mode'] == 'go'
+    if go != release_runs_go(manifest):
+        # The serving base runs the other service set than the signed release.
+        raise ValueError(SET_SWITCH_NEEDS_MAINTENANCE)
     for service, image in images.items():
         if service not in target['services']:
             # The serving base still uses the other engine service name.
             raise ValueError(RENAME_NEEDS_MAINTENANCE)
         target['services'][service]['image'] = image
+    if go and 'api-init' in target['services']:
+        # api-init runs the api image; it is shared (not in the cohort), so a generation update only
+        # restages it for the next maintenance. Go schema migrations never run online.
+        target['services']['api-init']['image'] = images['api']
     metadata = directory / 'fleet-release.json'
     if runtime.journal_file.exists():
         saved = read(metadata)
@@ -121,6 +135,15 @@ def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proo
         ops.wait_for_agent_stream_gateway(layout, timeout_seconds=getattr(args, 'health_timeout', 180))
         ops.wait_for_doctor_ok(args, timeout_seconds=getattr(args, 'health_timeout', 180))
     def commit(receipt):
+        if go:
+            # Go images have no shell or Python: repeat the directory setup with the Go set's
+            # storage-init (postgres image), as a one-off of the generation Compose file.
+            # The embedded security content is activated by api-init (`packetsafari-api init`, D23),
+            # which the Go front depends on in every generation.
+            runtime.dc('run', '--rm', '--no-deps', '--pull', 'never', 'storage-init')
+            result.update(ops._promote_release(layout, manifest, Path(saved['snapshot']), source=source,
+                          profile=ops.deployment_profile(args), backup_mode=backup_mode))
+            return
         # The normal initializer also activates bundled intelligence. Do that
         # after old jobs drain, using its existing signed/idempotent content API;
         # never run the initializer's migrations against overlapping generations.

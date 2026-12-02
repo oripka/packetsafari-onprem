@@ -54,9 +54,11 @@ AI_DEFAULT_URLS = {
     "openai": "https://api.openai.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
 }
-# Hosts the backend can reach without an egress approval (mirrors ai_egress_approval.py).
-# "packet-gateway" is the engine service's old host name (a network alias for one release).
-INTERNAL_HOSTS = {"localhost", "127.0.0.1", "::1", "backend", "worker", "packet-engine", "packet-gateway", "agent-stream-gateway"}
+# Hosts the backend (Python set) or api (Go set) can reach without an egress approval
+# (mirrors ai_egress_approval.py). "packet-gateway" is the engine service's old host name
+# (a network alias for one release).
+INTERNAL_HOSTS = {"localhost", "127.0.0.1", "::1", "backend", "worker", "api", "go-worker", "packet-engine",
+                  "packet-gateway", "agent-stream-gateway"}
 INTERNAL_SUFFIXES = (".svc.packetsafari.internal",)
 
 AIRGAPPED_DEFAULTS = {
@@ -563,12 +565,18 @@ def step_admin(ctx: SetupContext) -> None:
             handle.write(password + "\n")
         os.chmod(tmp_path, 0o600)
         out_path = tmp_dir / "setup-admin-result.json"
+        go = operations._runs_go_set(ctx.layout)
+        if go:
+            # Go set: the api binary's own subcommand (no shell or Python in the image); same JSON result.
+            service = operations.active_runtime_service(ctx.layout, "api")
+            command = ["/packetsafari-api", "create-admin", "-email", email, "-username", username, "-password-stdin"]
+            manual = f"docker exec -it packetsafari-api /packetsafari-api create-admin -email {email}"
+        else:
+            service = operations.active_backend_service(ctx.layout)
+            command = ["python3", "/app/scripts/create_initial_admin.py", "--email", email, "--username", username, "--password-stdin"]
+            manual = f"docker exec -it packetsafari-backend python3 /app/scripts/create_initial_admin.py --email {email}"
         try:
-            operations.docker_compose_exec(
-                ctx.layout, operations.active_backend_service(ctx.layout),
-                ["python3", "/app/scripts/create_initial_admin.py", "--email", email, "--username", username, "--password-stdin"],
-                stdin_path=tmp_path, stdout_path=out_path,
-            )
+            operations.docker_compose_exec(ctx.layout, service, command, stdin_path=tmp_path, stdout_path=out_path)
             result = json.loads(out_path.read_text(encoding="utf-8") or "{}")
         except Exception as exc:
             result = {}
@@ -578,7 +586,7 @@ def step_admin(ctx: SetupContext) -> None:
                 pass
             if result.get("reason") != "admin_exists":
                 raise SetupError(f"Creating the administrator failed: {exc}",
-                                 command=f"docker exec -it packetsafari-backend python3 /app/scripts/create_initial_admin.py --email {email}",
+                                 command=manual,
                                  suggestion="Run that command by hand, then run setup again.") from exc
         finally:
             out_path.unlink(missing_ok=True)
