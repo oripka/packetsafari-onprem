@@ -800,9 +800,16 @@ networks:
   egressclients:
     driver: bridge
     internal: true
+    # Fixed range: without one Docker may hand this network 172.20.0.0/16 first, which overlaps the app network.
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
   egressmon:
     driver: bridge
   edge:
     driver: bridge
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
