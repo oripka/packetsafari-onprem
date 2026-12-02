@@ -8,6 +8,12 @@ services:
     image: "{{ egress_proxy_image }}"
     container_name: packetsafari-egress-proxy
     restart: always
+    # Hardening (2 Dec 2026): read-only root; root user owns its state volume, no capability needed.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
     logging: *packetsafari-journald-logging
     env_file:
       - "{{ ironproxy_env_path }}"
@@ -701,6 +707,14 @@ services:
     image: "{{ postgres_image }}"
     container_name: packetsafari-postgres
     restart: always
+    # Hardening (2 Dec 2026): read-only root; the entrypoint chowns PGDATA and drops to postgres via gosu.
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run/postgresql:size=1m,uid=999,gid=999,mode=3777
     logging: *packetsafari-journald-logging
 {{ postgres_command }}
     env_file:
@@ -746,6 +760,7 @@ services:
     init: true
     restart: always
     stop_grace_period: 15s
+{{ engine_hardening }}
     logging: *packetsafari-journald-logging
     env_file:
       - "{{ runtime_env_path }}"
@@ -767,6 +782,7 @@ services:
     volumes:
       - packetsafari-storage:/storage
       - "{{ host_runtime_root }}:{{ container_runtime_root }}"
+{{ engine_tmp_volume }}
     depends_on:
       storage-init:
         condition: service_completed_successfully

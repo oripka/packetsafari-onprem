@@ -106,12 +106,18 @@ _PYTHON_ENGINE_PROCESS = {
         "python3 -c \"import http.client,sys; c=http.client.HTTPConnection('127.0.0.1',8092,timeout=3); "
         "c.request('GET','/healthz'); r=c.getresponse(); r.read(1024); sys.exit(0 if 200 <= r.status < 300 else 1)\"",
     ]),
+    "engine_hardening": "",
+    "engine_tmp_volume": "",
 }
 # `packet-engine gateway` (image FROM scratch): no shell, so the health check is the
 # binary's own GET /healthz mode (3 s timeout, exit 0/1).
 _RUST_ENGINE_PROCESS = {
     "engine_command": json.dumps(["/usr/local/bin/packet-engine", "gateway"]),
     "engine_healthcheck": json.dumps(["CMD", "/usr/local/bin/packet-engine", "gateway", "--health"]),
+    # Hardening (2 Dec 2026): read-only root; large temp data (inflated captures, maps) on a per-container
+    # disk volume at /tmp, not tmpfs.
+    "engine_hardening": "    read_only: true\n    cap_drop: [ALL]\n    security_opt: [\"no-new-privileges:true\"]",
+    "engine_tmp_volume": "      - /tmp",
 }
 
 
