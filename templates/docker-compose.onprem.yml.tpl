@@ -538,7 +538,8 @@ services:
     volumes:
       - packetsafari-storage:/storage
       - packetsafari-agentcli-runtime:/run/packetsafari-cli:ro
-      - packetsafari-codexruntime:/var/lib/packetsafari/codex:ro
+      # Read-write: follow-up chat writes the per-thread provider binding here in api role (2 Dec 2026).
+      - packetsafari-codexruntime:/var/lib/packetsafari/codex
       - "{{ host_runtime_root }}:{{ container_runtime_root }}"
       - "{{ host_runtime_root }}/configuration/iron-proxy:/app/configuration/iron-proxy"
       - "{{ host_runtime_root }}/configuration/egress-allowlist.production.yaml:/app/configuration/egress-allowlist.production.yaml"
