@@ -37,10 +37,10 @@ Expose only the ports needed for the deployment:
 - `3000/tcp` for the frontend if accessed directly
 - `8080/tcp` for backend health/API if accessed directly
 
-The frontend proxies browser WebSocket traffic from the same-origin `/sharkd`
+The frontend proxies browser WebSocket traffic from the same-origin `/packet-ws`
 path to the internal engine service (`packet-engine`; `packet-gateway` before the
 rename). Do not expose `4448/tcp` publicly. Set
-`NUXT_PUBLIC_SHARKD_WS_URL` only when an exceptional deployment intentionally
+`NUXT_PUBLIC_PACKET_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.
 

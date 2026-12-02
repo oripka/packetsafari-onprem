@@ -1549,6 +1549,8 @@ def _build_sizing_plan(layout: RuntimeLayout, requested_profile: str) -> dict[st
         "PACKETSAFARI_ROW_WINDOW_INFLIGHT_WAIT_SECONDS": "12",
         "PACKETSAFARI_ROW_WINDOW_LOCK_TTL_SECONDS": "30",
         "PACKETSAFARI_MAINTENANCE_STORAGE_CLEANUP_RESCHEDULE_ENABLED": "true",
+        # Go set name; the old name stays for the Python set of older releases.
+        "PACKETSAFARI_CAPTURE_ENGINE_LRU_SIZE": str(engine_session_lru_size),
         "PACKETSAFARI_CAPTURE_SHARKD_LRU_SIZE": str(engine_session_lru_size),
         "PACKETSAFARI_GATEWAY_ENGINE_MAX_PROCESSES": str(gateway_engine_processes),
         "PACKETSAFARI_SHARKD_PACKETSTATS_RULE_SHARD_WORKERS": str(rule_shard_workers),

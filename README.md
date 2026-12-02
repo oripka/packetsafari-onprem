@@ -186,12 +186,12 @@ Expose only the ports needed for the deployment:
 Only the frontend and the deployment proxy publish host ports. Backend, engine service, PostgreSQL and Redis
 publish none; they sit only on the internal app network.
 
-The frontend proxies browser WebSocket traffic from the same-origin `/sharkd`
+The frontend proxies browser WebSocket traffic from the same-origin `/packet-ws`
 path to the internal engine service (`packet-engine`; `packet-gateway` in releases
 before the rename, and an alias of `packet-engine` for one release after it). It is the
 only container with packet engines: the backend and the worker forward their engine
 requests to it. Do not expose `4448/tcp` publicly. Set
-`NUXT_PUBLIC_SHARKD_WS_URL` only when an exceptional deployment intentionally
+`NUXT_PUBLIC_PACKET_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.
 
