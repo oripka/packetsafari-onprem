@@ -220,6 +220,9 @@ def configuration(stack, directory):
                 environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name(engine, slot)}:8092'
             if serving['mode'] == 'go' and logical in ('app', 'worker'):
                 environment['PACKETSAFARI_ENGINE_REMOTE_URL'] = f'http://{name(engine, slot)}:8092'
+            if serving['mode'] == 'go' and logical == 'app':
+                # The app proxies the browser's /packet-ws to the engine; it must be its own generation's engine.
+                environment['PACKETSAFARI_PACKET_WS_UPSTREAM'] = f'{name(engine, slot)}:8092'
             if logical == ENGINE_SERVICE:
                 # The standalone engine service checks capture access with the front of its generation.
                 environment['PACKETSAFARI_CAPTURE_ACCESS_URL'] = f'http://{name(serving["service"], slot)}:{serving["port"]}'
