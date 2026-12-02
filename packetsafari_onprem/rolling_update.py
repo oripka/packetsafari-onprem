@@ -125,6 +125,12 @@ def compose_config(base, stack, directory):
         'ports': stack['ports'], 'volumes': [{'type': 'bind', 'source': str(directory / 'proxy'),
                  'target': '/etc/packetsafari-proxy', 'read_only': True}],
         'command': ['nginx', '-g', 'daemon off;', '-c', '/etc/packetsafari-proxy/nginx.conf'],
+        # Hardening (2 Dec 2026): read-only root; nginx temp/cache paths in tmpfs; master needs only
+        # CHOWN/SETUID/SETGID to start its unprivileged workers (listens on 8080/4448, no bind capability).
+        'read_only': True, 'cap_drop': ['ALL'], 'cap_add': ['CHOWN', 'SETUID', 'SETGID'],
+        'security_opt': ['no-new-privileges:true'],
+        'tmpfs': ['/tmp:size=256m', '/var/cache/nginx:size=64m', '/var/run:size=1m'],
+        'environment': {'NGINX_ENTRYPOINT_QUIET_LOGS': '1'},
     }
     if stack.get('gatewayPorts'):
         from .compose_defaults import engine_service_in
