@@ -232,6 +232,7 @@ def write_manifest(
     platform: str,
     security_content: dict[str, object],
     release_line: str = "ng",
+    upgrade_contract: dict | None = None,
 ) -> Path:
     tooling_version_path = REPO_ROOT / "VERSION"
     tooling_version = tooling_version_path.read_text(encoding="utf-8").strip() if tooling_version_path.exists() else "local"
@@ -246,6 +247,8 @@ def write_manifest(
         # ("ng" = the new on-prem line; hosts without a line marker are legacy and are never upgraded into ng).
         "manifestFormat": 2,
         "releaseLine": release_line,
+        # Upgrade contract of this release (enforced on ng hosts). Override per release with --upgrade-contract-* flags.
+        "upgradeContract": upgrade_contract or {"minFrom": "", "requiresBackup": True, "migrations": "forward-only"},
         "platform": platform,
         "configurationCatalog": configuration_catalog(app_root),
         "requiredEnv": required_onprem_env(app_root),
@@ -419,6 +422,9 @@ def main() -> int:
     parser.add_argument("--app-root", default=str(REPO_ROOT.parent / "packetsafari"))
     parser.add_argument("--version")
     parser.add_argument("--channel", default="local")
+    parser.add_argument("--upgrade-min-from", default="", help="upgradeContract.minFrom: oldest version this release upgrades from.")
+    parser.add_argument("--upgrade-migrations", default="forward-only", choices=["none", "forward-only", "reversible"])
+    parser.add_argument("--upgrade-backup-optional", action="store_true", help="upgradeContract.requiresBackup = false.")
     parser.add_argument("--release-line", default="ng", choices=["ng"], help="Release line recorded in the manifest (on-prem ng line).")
     parser.add_argument("--output-dir")
     parser.add_argument("--platform", default=default_docker_platform(), help="Image platform to build, defaults to native host architecture or DOCKER_PLATFORM.")
@@ -519,6 +525,8 @@ def main() -> int:
         platform=args.platform,
         security_content=security_content,
         release_line=args.release_line,
+        upgrade_contract={"minFrom": args.upgrade_min_from, "requiresBackup": not args.upgrade_backup_optional,
+                          "migrations": args.upgrade_migrations},
     )
     notes = output_dir / "release-notes.md"
     if not notes.exists():

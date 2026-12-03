@@ -2412,6 +2412,36 @@ def validate_release_line(layout: RuntimeLayout, manifest: dict, *, profile: str
         )
 
 
+UPGRADE_CONTRACT_MIGRATIONS = {"none", "forward-only", "reversible"}
+
+
+def validate_upgrade_contract(layout: RuntimeLayout, manifest: dict, *, profile: str, backup_mode: str) -> dict:
+    """Release round 1: the per-release upgrade contract (manifest ``upgradeContract``), enforced on ng hosts.
+
+    minFrom: oldest installed version this release upgrades from. requiresBackup: refuse --backup-mode skip.
+    migrations: none | forward-only | reversible (recorded and shown). A rollback restores the pre-upgrade snapshot in
+    every case, so data written after the upgrade is lost; the plan line says so before anything changes."""
+    contract = manifest.get("upgradeContract")
+    if profile == "saas" or not isinstance(contract, dict):
+        return {}
+    current = _current_release_version(layout)
+    min_from = str(contract.get("minFrom") or "").strip()
+    if min_from and current and _release_order_key(current) < _release_order_key(min_from):
+        raise RuntimeError(f"Release {manifest.get('version')} upgrades from {min_from} or newer; this host runs {current}. "
+                           f"Upgrade to {min_from} first.")
+    if contract.get("requiresBackup", True) and backup_mode == "skip":
+        raise RuntimeError(f"Release {manifest.get('version')} requires a backup before upgrading; --backup-mode skip is refused.")
+    migrations = str(contract.get("migrations") or "forward-only")
+    if migrations not in UPGRADE_CONTRACT_MIGRATIONS:
+        raise RuntimeError(f"Unknown upgradeContract.migrations {migrations!r}; this tooling understands "
+                           f"{', '.join(sorted(UPGRADE_CONTRACT_MIGRATIONS))}.")
+    # On-prem rollback restores the full pre-upgrade snapshot whatever the migrations are (rollback_release).
+    rollback = "rollback restores the pre-upgrade snapshot; data written after the upgrade is lost"
+    print(f"Upgrade contract: {current or 'unknown'} -> {manifest.get('version')}, migrations {migrations}, {rollback}.",
+          file=sys.stderr, flush=True)
+    return {"minFrom": min_from, "migrations": migrations, "rollback": rollback}
+
+
 def validate_upgrade_path(layout: RuntimeLayout, manifest: dict, *, profile: str = "") -> None:
     current = _current_release_version(layout)
     target = str(manifest.get("version") or "").strip()
@@ -7662,6 +7692,7 @@ def upgrade_release(args) -> dict:
             validate_manifest_format(manifest)
             validate_release_line(layout, manifest, profile=profile)
             validate_upgrade_path(layout, manifest, profile=profile)
+            validate_upgrade_contract(layout, manifest, profile=profile, backup_mode=backup_mode)
             if profile != "saas":
                 with tempfile.TemporaryDirectory(prefix="trust-", dir=layout.tmp_dir) as trust_work:
                     rotation = trust_set.apply_manifest_rotation(layout.state_dir, manifest, Path(trust_work))
