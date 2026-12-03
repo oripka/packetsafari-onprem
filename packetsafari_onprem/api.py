@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 from urllib import error, request
@@ -21,10 +23,55 @@ DEFAULT_BASE_URLS = (
 )
 
 
+# Go set: the app accepts onboarding calls only from loopback (httpx.ClientIP after the frontend proxy), and a host
+# request through the frontend arrives from the Docker gateway. As root, the ops tool therefore talks to the app from
+# inside the app container's network namespace (host curl under nsenter): the app sees 127.0.0.1, and only host root
+# can do this, which is what "local access" means. Base URL form: netns://<container>:<port>.
+NETNS_APP_CONTAINER = "packetsafari-app"
+NETNS_APP_PORT = 8080
+
+
+def _netns_base_url() -> str:
+    if os.geteuid() != 0 or not shutil.which("nsenter") or not shutil.which("curl") or not shutil.which("docker"):
+        return ""
+    try:
+        out = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", NETNS_APP_CONTAINER],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return f"netns://{NETNS_APP_CONTAINER}:{NETNS_APP_PORT}" if out.returncode == 0 and out.stdout.strip() == "true" else ""
+
+
+def _netns_request(base_url: str, method: str, path: str, data: bytes | None, headers: dict[str, str], timeout: int) -> tuple[int, str]:
+    target = base_url[len("netns://"):]
+    container, _, port = target.partition(":")
+    pid = subprocess.run(["docker", "inspect", "-f", "{{.State.Pid}}", container], capture_output=True, text=True, timeout=10)
+    if pid.returncode != 0 or not pid.stdout.strip().isdigit() or pid.stdout.strip() == "0":
+        raise OSError(f"container {container} is not running")
+    command = ["nsenter", f"--net=/proc/{pid.stdout.strip()}/ns/net", "curl", "-sS", "--max-time", str(timeout),
+               "-X", method, "-o", "-", "-w", "\n%{http_code}"]
+    for key, value in headers.items():
+        command += ["-H", f"{key}: {value}"]
+    if data is not None:
+        command += ["--data-binary", "@-"]
+    command.append(f"http://127.0.0.1:{port or NETNS_APP_PORT}{path}")
+    result = subprocess.run(command, input=data, capture_output=True, timeout=timeout + 10)
+    if result.returncode != 0:
+        raise OSError(result.stderr.decode("utf-8", errors="replace").strip() or f"curl exit {result.returncode}")
+    body, _, code = result.stdout.decode("utf-8", errors="replace").rpartition("\n")
+    return int(code or 0), body
+
+
 def _probe_url(base_url: str) -> bool:
     candidate = str(base_url or "").strip().rstrip("/")
     if not candidate:
         return False
+    if candidate.startswith("netns://"):
+        try:
+            code, _ = _netns_request(candidate, "GET", "/api/v2/onprem/status", None, {"Accept": "application/json"}, 5)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return False
+        return 0 < code < 500
     try:
         req = request.Request(f"{candidate}/api/v2/onprem/status", method="GET", headers={"Accept": "application/json"})
         with request.urlopen(req, timeout=2) as response:
@@ -42,6 +89,9 @@ def detect_api_base_url(preferred: str | None = None) -> str:
     env_candidate = str(os.getenv("PACKETSAFARI_API_BASE_URL") or "").strip()
     if env_candidate:
         candidates.append(env_candidate)
+    netns = _netns_base_url()
+    if netns:
+        candidates.append(netns)
     candidates.extend(DEFAULT_BASE_URLS)
 
     seen: set[str] = set()
@@ -72,6 +122,14 @@ class LocalApiClient:
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
+        if self.base_url.startswith("netns://"):
+            try:
+                code, raw = _netns_request(self.base_url, method.upper(), path, data, headers, 15)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                raise ApiError(str(exc)) from exc
+            if code >= 400:
+                raise ApiError(f"{code}: {raw}")
+            return self._decode(path, raw)
         req = request.Request(self._url(path), method=method.upper(), data=data, headers=headers)
         try:
             with request.urlopen(req, timeout=15) as response:
@@ -81,6 +139,10 @@ class LocalApiClient:
             raise ApiError(f"{exc.code} {exc.reason}: {body}") from exc
         except OSError as exc:
             raise ApiError(str(exc)) from exc
+        return self._decode(path, raw)
+
+    @staticmethod
+    def _decode(path: str, raw: str) -> dict:
         try:
             payload_obj = json.loads(raw or "{}")
         except json.JSONDecodeError as exc:
