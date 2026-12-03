@@ -541,6 +541,22 @@ def _read_json(path: Path, default: dict | list | None = None):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# The Go app (uid 4242, gid 4141) rewrites these in place (onboarding draft/finalize); created by root as 0644 they were
+# read-only for it ("open .../deployment-state.json: permission denied") and runtime.env was world-readable with the
+# database password and signing secrets (baseline drill on gaia, 3 Dec 2026). Owner app user, mode 0640.
+APP_UID = 4242
+APP_GID = 4141
+
+
+def grant_app_state_files(layout: "RuntimeLayout") -> None:
+    if os.geteuid() != 0:
+        return
+    for path in (layout.runtime_env_path, layout.deployment_state_path):
+        if path.exists() and not path.is_symlink():
+            os.chown(path, APP_UID, APP_GID)
+            path.chmod(0o640)
+
+
 def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -2133,6 +2149,8 @@ def render_compose(layout: RuntimeLayout, manifest_path: Path, *, source_root: P
     _sync_acme_egress_config(layout)
     # On-prem only; the SaaS render keeps its earlier output (Stockholm is not changed by this line of work).
     agent_runner_apparmor = ensure_agent_runner_apparmor(root) if profile == "onprem" else "unconfined"
+    if profile == "onprem":
+        grant_app_state_files(layout)
     _run_script(
         root,
         "render_compose.py",
@@ -4407,6 +4425,7 @@ def write_runtime_env(
     ]
     )
     layout.runtime_env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    grant_app_state_files(layout)
     # The compose template mounts ironproxy.env into egress-proxy (env_file); without it `compose up` fails
     # (baseline drill on gaia, 3 Dec 2026). Upstream provider secrets go here later (config prompt-env / egress).
     if not layout.ironproxy_env_path.exists():
@@ -5016,6 +5035,8 @@ def write_deployment_state(
         "rollback": {},
     }
     _write_json(layout.deployment_state_path, payload)
+    if profile == "onprem":
+        grant_app_state_files(layout)
 
 
 def install_release(args) -> dict:
