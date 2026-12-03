@@ -38,6 +38,30 @@ require_cmd() {
   }
 }
 
+# Release public key of this release, pinned at build time (scripts/build_local_release.py replaces the placeholder).
+RELEASE_PUBLIC_KEY_PEM='@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@'
+
+verify_bootstrap_manifest() {
+  local manifest="$1" signature="$2" key="${TMP_DIR}/release-public.pem"
+  BOOTSTRAP_UNSIGNED=0
+  if [ "${RELEASE_PUBLIC_KEY_PEM}" = "@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@" ]; then
+    if [ -f "${SCRIPT_DIR}/keys/release-public.pem" ]; then cp "${SCRIPT_DIR}/keys/release-public.pem" "$key"; else key=""; fi
+  else
+    printf '%s\n' "${RELEASE_PUBLIC_KEY_PEM}" > "$key"
+  fi
+  if [ -n "$key" ] && [ -s "$signature" ] && openssl dgst -sha256 -verify "$key" -signature "$signature" "$manifest" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "${PACKETSAFARI_BOOTSTRAP_ALLOW_UNSIGNED:-}" = "1" ]; then
+    echo "WARNING: bootstrap manifest signature missing or invalid; continuing because PACKETSAFARI_BOOTSTRAP_ALLOW_UNSIGNED=1." >&2
+    BOOTSTRAP_UNSIGNED=1
+    return 0
+  fi
+  echo "Bootstrap manifest signature missing or invalid; refusing to run downloaded code." >&2
+  echo "Use the bootstrap.sh shipped with the release (it pins the release key)." >&2
+  exit 1
+}
+
 fetch() {
   local rel="$1"
   local out="$2"
@@ -104,6 +128,7 @@ install_ubuntu_host_deps
 require_cmd curl
 require_cmd python3
 require_cmd tar
+require_cmd openssl
 require_cmd docker
 if ! docker compose version >/dev/null 2>&1; then
   echo "Required command not found: docker compose" >&2
@@ -129,6 +154,16 @@ else
     fetch_url "${ARCHIVE_URL}" "${ARCHIVE_PATH}"
   fi
 
+  # Release round 1: the manifest that carries the checksums must be signed by the release key pinned below.
+  if [ -f "${SCRIPT_DIR}/bootstrap-manifest.json.sig" ]; then
+    cp "${SCRIPT_DIR}/bootstrap-manifest.json.sig" "${TMP_DIR}/bootstrap-manifest.json.sig"
+  elif [ -n "${BOOTSTRAP_MANIFEST_URL}" ]; then
+    fetch_url "${BOOTSTRAP_MANIFEST_URL}.sig" "${TMP_DIR}/bootstrap-manifest.json.sig" 2>/dev/null || true
+  else
+    fetch "bootstrap-manifest.json.sig" "${TMP_DIR}/bootstrap-manifest.json.sig" 2>/dev/null || true
+  fi
+  verify_bootstrap_manifest "${TMP_DIR}/bootstrap-manifest.json" "${TMP_DIR}/bootstrap-manifest.json.sig"
+
   EXPECTED_ARCHIVE_SHA="$(python3 - <<'PY' "${TMP_DIR}/bootstrap-manifest.json"
 import json, sys
 data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
@@ -136,6 +171,10 @@ print(((data.get("files") or {}).get("packetsafari-onprem.tar.gz") or {}).get("s
 PY
 )"
   ACTUAL_ARCHIVE_SHA="$(sha256_file "$ARCHIVE_PATH")"
+  if [ "${BOOTSTRAP_UNSIGNED:-0}" != "1" ] && { [ -z "$EXPECTED_ARCHIVE_SHA" ] || [ "$EXPECTED_ARCHIVE_SHA" = "REPLACE_ARCHIVE_SHA256" ]; }; then
+    echo "The signed bootstrap manifest has no checksum for packetsafari-onprem.tar.gz; refusing to run it." >&2
+    exit 1
+  fi
   if [ -n "$EXPECTED_ARCHIVE_SHA" ] && [ "$EXPECTED_ARCHIVE_SHA" != "REPLACE_ARCHIVE_SHA256" ] && [ "$EXPECTED_ARCHIVE_SHA" != "$ACTUAL_ARCHIVE_SHA" ]; then
     echo "PacketSafari on-prem archive checksum verification failed." >&2
     exit 1

@@ -343,8 +343,17 @@ def create_onprem_archive(output_dir: Path) -> Path:
     return archive_path
 
 
-def write_bootstrap_files(output_dir: Path) -> None:
-    shutil.copy2(REPO_ROOT / "bootstrap.sh", output_dir / "bootstrap.sh")
+BOOTSTRAP_KEY_PLACEHOLDER = "@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@"
+
+
+def write_bootstrap_files(output_dir: Path, *, release_public_key: Path | None = None, release_private_key: Path | None = None) -> None:
+    # Release round 1: this release's public key is pinned inside bootstrap.sh, and bootstrap-manifest.json is signed,
+    # so bootstrap runs nothing whose checksum does not come from a signed file.
+    script = (REPO_ROOT / "bootstrap.sh").read_text(encoding="utf-8")
+    if release_public_key is not None:
+        script = script.replace(BOOTSTRAP_KEY_PLACEHOLDER, release_public_key.read_text(encoding="utf-8").strip())
+    (output_dir / "bootstrap.sh").write_text(script, encoding="utf-8")
+    (output_dir / "bootstrap.sh").chmod(0o755)
     version_path = REPO_ROOT / "VERSION"
     archive_path = output_dir / "packetsafari-onprem.tar.gz"
     if version_path.exists():
@@ -367,6 +376,9 @@ def write_bootstrap_files(output_dir: Path) -> None:
         },
     }
     (output_dir / "bootstrap-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if release_private_key is not None:
+        run(["openssl", "dgst", "-sha256", "-sign", str(release_private_key), "-out",
+             str(output_dir / "bootstrap-manifest.json.sig"), str(output_dir / "bootstrap-manifest.json")])
 
 
 def write_install_notes(output_dir: Path, bundle_name: str, *, version: str, platform: str, dev_license: bool) -> Path:
@@ -544,7 +556,7 @@ def main() -> int:
         bundle_args.extend(["--split-size-mb", str(args.split_size_mb)])
     run(bundle_args)
 
-    write_bootstrap_files(output_dir)
+    write_bootstrap_files(output_dir, release_public_key=release_public_key, release_private_key=release_private_key)
     install_notes = write_install_notes(output_dir, f"packetsafari-{version}-offline.tar.zst", version=version, platform=args.platform, dev_license=dev_license)
 
     print(json.dumps({
