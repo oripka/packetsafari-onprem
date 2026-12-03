@@ -4353,6 +4353,18 @@ def write_runtime_env(
     ]
     )
     layout.runtime_env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # The compose template mounts ironproxy.env into egress-proxy (env_file); without it `compose up` fails
+    # (baseline drill on gaia, 3 Dec 2026). Upstream provider secrets go here later (config prompt-env / egress).
+    if not layout.ironproxy_env_path.exists():
+        write_env_file(
+            layout.ironproxy_env_path,
+            {},
+            header_lines=[
+                "# Managed by PacketSafari ops.",
+                "# Upstream egress proxy secrets. Mount only into egress-proxy.",
+            ],
+        )
+        layout.ironproxy_env_path.chmod(0o600)
 
 
 def _release_version(manifest_path: Path) -> str:
