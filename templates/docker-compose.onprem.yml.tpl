@@ -471,6 +471,9 @@ services:
     command: ["init"]
     volumes:
       - packetsafari-storage:/storage
+      # The on-prem state tree (/storage/onprem/state, env, secrets) is the runtime root, as in app; without it
+      # init found only the root-owned mount point and failed with "mkdir /storage/onprem/state" (gaia drill 3 Dec 2026).
+      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
     depends_on:
       storage-init:
         condition: service_completed_successfully
