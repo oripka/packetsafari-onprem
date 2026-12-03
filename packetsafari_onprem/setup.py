@@ -510,6 +510,14 @@ def step_finalize(ctx: SetupContext) -> None:
 
     client = _connect(ctx)
     values = {**{k: v for k, v in ctx.values.items()}, **ctx.secrets}
+    # Resume after a finalize whose restart or readiness wait failed: onboarding is already off, so validate/finalize
+    # would be refused (403); continue with the restart and the readiness wait (gaia drill 3 Dec 2026).
+    summary = client.health_summary()
+    state_mode = str((operations._read_json(ctx.layout.deployment_state_path, {}).get("deployment") or {}).get("mode") or "")
+    if summary.get("reachable") and not summary.get("onboardingMode") and state_mode == "normal":
+        _ok("Configuration was already applied; continuing with the restart.")
+        _restart_and_wait(ctx)
+        return
     try:
         check = client.onboarding_validate(values).get("data") or {}
     except ApiError as exc:
@@ -532,6 +540,12 @@ def step_finalize(ctx: SetupContext) -> None:
     except ApiError as exc:
         raise SetupError(f"Applying the configuration failed: {exc}", command="POST /api/v2/onprem/onboarding/finalize") from exc
     _ok("Configuration written. Restarting PacketSafari…")
+    _restart_and_wait(ctx)
+
+
+def _restart_and_wait(ctx: SetupContext) -> None:
+    from . import operations
+
     try:
         operations.docker_compose_up(ctx.layout, pull_policy="never")
     except Exception as exc:
