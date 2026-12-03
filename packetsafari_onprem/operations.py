@@ -7077,6 +7077,43 @@ print(json.dumps(out))
     return payload
 
 
+GO_ISOLATION_PROBE = r"""
+d=blocked; timeout 4 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null && d=reachable
+p="blocked: proxy unreachable"
+if exec 3<>"/dev/tcp/$PROXY_HOST/$PROXY_PORT" 2>/dev/null; then
+  printf 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n' >&3
+  line=""; read -r -t 8 line <&3 || true; line=$(printf '%s' "$line" | tr -d '\r"\\')
+  case "$line" in *" 200"*) p="reachable: $line" ;; "") p="blocked: no answer" ;; *) p="blocked: $line" ;; esac
+fi
+printf '{"direct":"%s","proxy":"%s"}\n' "$d" "$p"
+"""
+
+
+def _go_airgapped_isolation_probe(layout: RuntimeLayout, runtime_env: dict[str, str]) -> dict[str, object]:
+    """Go service set: the same proof as the Python probe, run in the app container's own network namespace by a
+    throwaway container from the running postgres image (bash /dev/tcp; the app image has no shell). Direct TCP to a
+    public address and a CONNECT through the egress proxy to a public host must both be refused."""
+    proxy = urllib.parse.urlparse(str(runtime_env.get("PACKETSAFARI_EGRESS_PROXY_URL") or "http://egress-proxy:10000"))
+    try:
+        image = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}}", "packetsafari-postgres"],
+                               check=True, capture_output=True, text=True, timeout=20).stdout.strip()
+        result = subprocess.run(
+            ["docker", "run", "--rm", "--network", "container:packetsafari-app", "--entrypoint", "bash",
+             "--user", "999:999", "--cap-drop", "ALL", "--read-only", "--security-opt", "no-new-privileges",
+             "-e", f"PROXY_HOST={proxy.hostname or 'egress-proxy'}", "-e", f"PROXY_PORT={proxy.port or 10000}",
+             image, "-c", GO_ISOLATION_PROBE],
+            check=True, capture_output=True, text=True, timeout=45,
+        )
+        out = json.loads(result.stdout.strip().splitlines()[-1])
+    except Exception as exc:  # fail closed
+        return {"ok": False, "error": f"probe failed: {exc.__class__.__name__}: {str(exc)[:200]}",
+                "message": "Direct and proxied access to public hosts must both be refused on an air-gapped deployment."}
+    out["ok"] = str(out.get("direct", "")).startswith("blocked") and str(out.get("proxy", "")).startswith("blocked")
+    out["probe"] = "go-netns"
+    out["message"] = "Direct and proxied access to public hosts must both be refused on an air-gapped deployment."
+    return out
+
+
 def _ai_endpoint_probe(layout: RuntimeLayout) -> dict[str, object]:
     """Run the application's own provider connection test (same code as Admin → Test connection)."""
     probe = """
@@ -7296,10 +7333,8 @@ def doctor_deployment(args) -> dict:
     onboarding = _truthy(runtime_env.get("PACKETSAFARI_ONPREM_ONBOARDING_ENABLED"))
     if profile == "onprem" and policy == "airgapped" and not onboarding:
         if go:
-            # TODO(go-port): the isolation proof runs Python inside the backend. Fail closed for the Go
-            # set until a probe exists (e.g. a one-off in an image with a shell on the app network).
-            add_check("airgapped_isolation", False, error="not_implemented_for_go_set",
-                      message="The air-gapped isolation proof has no Go service set probe yet.")
+            isolation = _go_airgapped_isolation_probe(layout, runtime_env)
+            add_check("airgapped_isolation", bool(isolation.get("ok")), **isolation)
         else:
             isolation = _airgapped_isolation_probe(layout)
             add_check("airgapped_isolation", bool(isolation.get("ok")), **isolation)
