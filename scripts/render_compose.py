@@ -261,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
         **_engine_topology(engine_service, rust_engine,
                            "http://app:8080" if go else "http://backend:80"),
         "app_image": image_ref(images, "app"),
+        # Quoted YAML scalar: version-bounded checks in the Go set read PACKETSAFARI_VERSION (no app-version.json in the image).
+        "release_version": json.dumps(str(manifest.get("version") or "")),
         "go_worker_image": image_ref(images, "worker") if go else "",
         "agent_runner_image": image_ref(images, "agent-runner"),
         **_service_set_values(go),

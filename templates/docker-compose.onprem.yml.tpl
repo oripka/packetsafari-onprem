@@ -468,6 +468,9 @@ services:
     # Apply pending migrations, write the seed rows, create the storage tree and activate the
     # embedded signed security-content pack (D23; replaces the Python bootstrap). storage-init
     # repairs ownership of existing volumes first.
+    environment:
+      # Release version for the bounded security-content check at init (no app-version.json in the Go image).
+      PACKETSAFARI_VERSION: {{ release_version }}
     command: ["init"]
     volumes:
       - packetsafari-storage:/storage
@@ -496,6 +499,8 @@ services:
     env_file:
       - "{{ runtime_env_path }}"
     environment:
+      # Release version for version-bounded checks (security content compatibility); the Go images carry no app-version.json.
+      PACKETSAFARI_VERSION: {{ release_version }}
       # One program, role by switch (Go D24); split: this container serves HTTP, the worker container runs jobs.
       PACKETSAFARI_APP_ROLE: api
       PACKETSAFARI_GO_LISTEN: ":8080"
@@ -630,6 +635,8 @@ services:
     env_file:
       - "{{ runtime_env_path }}"
     environment:
+      # Release version for version-bounded checks (security content compatibility); the Go images carry no app-version.json.
+      PACKETSAFARI_VERSION: {{ release_version }}
       PACKETSAFARI_APP_ROLE: worker
       PACKETSAFARI_GO_WORKER_LISTEN: ":8081"
       # CLIs run in agent-runner, never in this container.
