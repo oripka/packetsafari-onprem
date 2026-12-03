@@ -562,6 +562,66 @@ def grant_app_state_files(layout: "RuntimeLayout") -> None:
             path.chmod(0o640)
 
 
+def _secret_paths(layout: "RuntimeLayout") -> list[Path]:
+    paths = [layout.runtime_env_path, layout.ironproxy_env_path]
+    if layout.secrets_dir.is_dir():
+        paths += [p for p in layout.secrets_dir.iterdir() if p.is_file() and not p.is_symlink()]
+    return [p for p in paths if p.exists() and not p.is_symlink()]
+
+
+def harden_secret_modes(layout: "RuntimeLayout") -> None:
+    """Backups hold a database dump and copies of runtime.env: backup root and snapshot directories 0700. Secret-bearing
+    files are never world-readable (gaia drill 3 Dec 2026: dump 0644 in a 0755 directory, runtime.env 0644). Runs on
+    every on-prem render, so an update repairs existing hosts."""
+    if os.geteuid() != 0:
+        return
+    if layout.backup_dir.is_dir():
+        layout.backup_dir.chmod(0o700)
+        for child in layout.backup_dir.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                child.chmod(0o700)
+    for path in _secret_paths(layout):
+        mode = path.stat().st_mode & 0o777
+        if mode & 0o007:
+            path.chmod(mode & 0o770)
+
+
+def secret_mode_report(layout: "RuntimeLayout") -> dict:
+    problems = []
+    for path in _secret_paths(layout):
+        if path.stat().st_mode & 0o007:
+            problems.append(f"{path} is readable by every local user")
+    if layout.backup_dir.is_dir():
+        for path in [layout.backup_dir, *[c for c in layout.backup_dir.iterdir() if c.is_dir() and not c.is_symlink()]]:
+            if path.stat().st_mode & 0o077:
+                problems.append(f"{path} is open to other users (backups hold the database dump)")
+    return {"ok": not problems, "problems": problems[:10],
+            "message": "Secret files and backups are closed to other users." if not problems
+            else "Run `sudo packetsafari-ops upgrade` or `chmod -R go-rwx` on the listed paths."}
+
+
+def published_ports_report() -> dict:
+    """D30: only the edge container publishes host ports (packetsafari-frontend: 80/443 with TLS, else the plain-HTTP
+    port). Any other PacketSafari container with a published port fails."""
+    try:
+        out = subprocess.run(["docker", "ps", "--filter", "name=packetsafari-", "--format", "{{.Names}}\t{{.Ports}}"],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "message": f"docker ps failed: {exc}"}
+    offenders, edge = [], ""
+    for line in out.stdout.splitlines():
+        name, _, ports = line.partition("\t")
+        if "->" not in ports:
+            continue
+        if name == "packetsafari-frontend":
+            edge = ports
+        else:
+            offenders.append(f"{name}: {ports}")
+    return {"ok": not offenders, "edgePorts": edge, "offenders": offenders,
+            "message": "Only the edge container publishes host ports." if not offenders
+            else "Containers other than the edge publish host ports: " + "; ".join(offenders)}
+
+
 def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -2156,6 +2216,7 @@ def render_compose(layout: RuntimeLayout, manifest_path: Path, *, source_root: P
     agent_runner_apparmor = ensure_agent_runner_apparmor(root) if profile == "onprem" else "unconfined"
     if profile == "onprem":
         grant_app_state_files(layout)
+        harden_secret_modes(layout)
     _run_script(
         root,
         "render_compose.py",
@@ -5639,6 +5700,9 @@ def snapshot_runtime(layout: RuntimeLayout) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     snapshot_dir = layout.backup_dir / stamp
     snapshot_dir.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        layout.backup_dir.chmod(0o700)
+        snapshot_dir.chmod(0o700)
     for src, prefix, suffix in (
         (layout.release_manifest_path, "release-manifest", ".json"),
         (layout.runtime_env_path, "runtime", ".env"),
@@ -6997,6 +7061,19 @@ def doctor_deployment(args) -> dict:
         add_check("network_isolation", not stale_network and not stale_helpers, staleAppNetwork=stale_network,
                   retiredHelpersRendered=stale_helpers,
                   message="App containers have no route out; only egress-proxy reaches outside networks.")
+        if profile == "onprem":
+            ports = published_ports_report()
+            add_check("published_ports", bool(ports.get("ok")), **ports)
+            modes = secret_mode_report(layout)
+            add_check("secret_file_modes", bool(modes.get("ok")), **modes)
+            restricted = userns_restricted()
+            loaded = apparmor_profile_loaded(AGENT_RUNNER_APPARMOR_PROFILE)
+            add_check("agent_sandbox_apparmor", loaded or not restricted, userNamespacesRestricted=restricted,
+                      profileLoaded=loaded, grants="unconfined + userns (agent-runner container only)",
+                      message=("Agent sandbox: user namespaces allowed by the packetsafari-agent-runner profile." if restricted and loaded
+                               else "Agent sandbox: host does not restrict user namespaces; no profile needed." if not restricted
+                               else "This host restricts user namespaces and the packetsafari-agent-runner profile is not loaded: "
+                                    "run `sudo packetsafari-ops upgrade` (it installs and loads the profile)."))
 
     maintenance = storage_maintenance_health(layout)
     add_check(
