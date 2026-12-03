@@ -7208,6 +7208,12 @@ def doctor_deployment(args) -> dict:
         add_check("tls", True, usable=bool(tls_report.get("ok")),
                   **{key: value for key, value in tls_report.items() if key not in {"ok", "warning"}},
                   warning=bool(tls_report.get("warning")) or not tls_report.get("ok"))
+        bind = str(runtime_env.get("PACKETSAFARI_PLAIN_HTTP_BIND") or "").strip().lower()
+        if bind == "all" and not tls_report.get("ok"):
+            add_check("plain_http_bind", True, warning=True, bind="all",
+                      message="Plain HTTP is served on all addresses (recorded lab choice). Production: `packetsafari-ops tls enable`.")
+        elif bind:
+            add_check("plain_http_bind", True, bind=bind)
 
     try:
         validate_manifest_profile(manifest, expected_profile=profile)

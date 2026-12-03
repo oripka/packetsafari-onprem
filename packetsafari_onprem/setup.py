@@ -343,6 +343,7 @@ def step_deployment(ctx: SetupContext) -> None:
     url = ask_text(ctx, "public_url", "Public URL", default=str(ctx.values.get("APP_BASE_URL") or "") or "http://" + _default_hostname() + ":3000",
                    required=True, validator=_valid_url).rstrip("/")
     _check_plain_http_port(url)
+    ctx.report["plainHttpBind"] = _decide_plain_http_bind(ctx, url)
     policy = ask_choice(ctx, "connectivity_policy", "How is this server connected?", [
         ("airgapped", "Air-gapped (no internet, ever)", "Internet features are turned off. Updates come from signed bundles."),
         ("restricted", "Restricted (internet only through approved hosts)", "Outbound traffic is allowed to approved hosts only."),
@@ -371,6 +372,49 @@ def step_deployment(ctx: SetupContext) -> None:
         _warn("Plain HTTP: passkeys and secure cookies are off. For production run `sudo packetsafari-ops tls enable` "
               "after setup (see `packetsafari-ops tls --help`), or put your own TLS proxy in front.")
     _ok(f"Public URL {url} · policy {policy}")
+
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _decide_plain_http_bind(ctx: SetupContext, url: str) -> str:
+    """D39: plain HTTP is bound to loopback unless the operator records the lab choice "all addresses".
+
+    https URL -> "tls" (port 3000 goes to loopback when `tls enable` runs). http://localhost -> "loopback".
+    http on a network name -> needs answer http_bind=all (prompt: explicit yes); doctor then shows it yellow."""
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        return "tls"
+    if (parts.hostname or "").lower() in LOOPBACK_HOSTS:
+        return "loopback"
+    answer = str(ctx.answers.get("http_bind") or "").strip().lower()
+    if answer == "all" or (not answer and ctx.interactive and ask_bool(
+            ctx, "http_bind_all", "Plain HTTP on the network is for labs and tests only (no TLS, no secure cookies). "
+            "Serve it on all addresses here?", default=False)):
+        _warn("Plain HTTP on all addresses (lab choice, recorded; doctor shows it yellow).")
+        return "all"
+    raise SetupError(f"{url} is plain HTTP on the network; PacketSafari binds plain HTTP to this host only by default.",
+                     suggestion="Use an https:// URL and run `sudo packetsafari-ops tls enable` after setup, or record the "
+                                "lab choice with answer http_bind=all.")
+
+
+def apply_plain_http_bind(layout, bind: str) -> None:
+    """Write the bind decision into runtime.env (after finalize, which rewrites the file), keeping owner and mode."""
+    from .envfile import parse_env_file, write_env_file
+
+    if bind not in {"loopback", "all"}:
+        return
+    path = layout.runtime_env_path
+    st = path.stat()
+    env = parse_env_file(path)
+    env["PACKETSAFARI_PLAIN_HTTP_BIND"] = bind
+    if bind == "loopback":
+        env["PACKETSAFARI_FRONTEND_PUBLISH"] = "127.0.0.1:3000"
+    else:
+        env.pop("PACKETSAFARI_FRONTEND_PUBLISH", None)  # template default: port 3000 on all addresses
+    write_env_file(path, env)
+    os.chown(path, st.st_uid, st.st_gid)
+    os.chmod(path, st.st_mode & 0o777)
 
 
 def _default_hostname() -> str:
@@ -566,6 +610,9 @@ def step_finalize(ctx: SetupContext) -> None:
 def _restart_and_wait(ctx: SetupContext) -> None:
     from . import operations
 
+    bind = str(ctx.report.get("plainHttpBind") or "")
+    if bind:
+        apply_plain_http_bind(ctx.layout, bind)
     try:
         operations.docker_compose_up(ctx.layout, pull_policy="never")
     except Exception as exc:
