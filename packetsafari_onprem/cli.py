@@ -149,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_source.add_argument("--bundle", help="Offline install bundle path or URL.")
     install.add_argument("--license", help="License token path or URL. Required with --manifest; optional with --bundle if bundled.")
     install.add_argument("--channel", default="stable", help="Release channel for default connected install discovery.")
-    install.add_argument("--platform", default="linux-arm64", help="Release platform for default connected install discovery.")
+    install.add_argument("--platform", default=None, help="Release platform for default connected install discovery (default: detected from the host).")
     install.add_argument(
         "--manifest-url",
         help="Release manifest URL/path. If omitted, uses PACKETSAFARI_UPDATE_MANIFEST_URL or the default release channel.",
@@ -261,7 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Backup policy. Defaults to inline for onprem and require-recent for saas.",
     )
     upgrade.add_argument("--channel", default="stable", help="Release channel for default connected upgrade discovery.")
-    upgrade.add_argument("--platform", default="linux-arm64", help="Release platform for default connected upgrade discovery.")
+    upgrade.add_argument("--platform", default=None, help="Release platform for default connected upgrade discovery (default: detected from the host).")
     upgrade.add_argument(
         "--manifest-url",
         help="Release manifest URL/path. If omitted, uses PACKETSAFARI_UPDATE_MANIFEST_URL or the default release channel.",
@@ -368,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Deployment profile. Defaults to the active installed profile.",
     )
     update.add_argument("--channel", default="stable", help="Release channel for default update discovery.")
-    update.add_argument("--platform", default="linux-arm64", help="Release platform for default update discovery.")
+    update.add_argument("--platform", default=None, help="Release platform for default update discovery (default: detected from the host).")
     update.add_argument(
         "--manifest-url",
         help="Release manifest URL/path. If omitted, uses PACKETSAFARI_UPDATE_MANIFEST_URL or the default release channel.",

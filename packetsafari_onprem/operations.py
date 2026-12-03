@@ -134,7 +134,21 @@ DEFAULT_LOGGING_VALUES = {
     "AUDIT_FORWARDER_TYPE": "none",
 }
 GLOBAL_WRAPPER_PATH = Path("/usr/local/bin/packetsafari-ops")
-DEFAULT_UPDATE_PLATFORM = "linux-arm64"
+_MACHINE_PLATFORMS = {"x86_64": "linux-amd64", "amd64": "linux-amd64", "aarch64": "linux-arm64", "arm64": "linux-arm64"}
+
+
+def detect_release_platform() -> str:
+    """Release platform of this host (linux-amd64 / linux-arm64), from the kernel's machine name.
+
+    Used whenever --platform is not given, so an amd64 host never fetches the arm64 release by default."""
+    machine = os.uname().machine.lower()
+    platform = _MACHINE_PLATFORMS.get(machine)
+    if platform is None:
+        raise RuntimeError(f"Unsupported host architecture {machine!r}; pass --platform linux-amd64 or linux-arm64.")
+    return platform
+
+
+DEFAULT_UPDATE_PLATFORM = "linux-arm64"  # display fallback only; discovery uses detect_release_platform()
 DEFAULT_UPDATE_BASE_URL = "https://releases.packetsafari.com"
 DEFAULT_SAAS_UPDATE_BUCKET = "packetsafari-release-channels-166826692770"
 DEFAULT_SAAS_UPDATE_REGION = "eu-central-1"
@@ -4554,7 +4568,7 @@ def _update_manifest_source(args, layout: RuntimeLayout) -> str:
         return update_value
     profile = _requested_or_active_profile(args, layout)
     channel = str(getattr(args, "channel", "") or active_manifest.get("channel") or "stable").strip()
-    platform = str(getattr(args, "platform", "") or DEFAULT_UPDATE_PLATFORM).strip()
+    platform = str(getattr(args, "platform", "") or detect_release_platform()).strip()
     if profile == "saas":
         bucket = str(os.getenv("PACKETSAFARI_SAAS_UPDATE_BUCKET") or DEFAULT_SAAS_UPDATE_BUCKET).strip()
         return f"s3://{bucket}/channels/{profile}/{channel}/{platform}/release-manifest.json"
@@ -4761,7 +4775,7 @@ def _update_check_payload(args, layout: RuntimeLayout, manifest_path: Path) -> d
         **app,
         "channel": str(manifest.get("channel") or ""),
         "profile": profile,
-        "platform": str(getattr(args, "platform", "") or DEFAULT_UPDATE_PLATFORM),
+        "platform": str(getattr(args, "platform", "") or detect_release_platform()),
         "manifest": str(manifest_path),
         "source": _update_manifest_source(args, layout),
         "backupMode": resolve_backup_mode(args, profile=profile),
