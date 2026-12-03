@@ -6306,6 +6306,44 @@ def verify_bundle_checksums(bundle_dir: Path) -> None:
             raise RuntimeError(f"Checksum mismatch for {rel}: expected {expected_digest}, got {actual}")
 
 
+def verify_bundle_archive_signature(layout: RuntimeLayout, archive: Path, bundle_source: str, work_dir: Path, args, *, public_key: str | None) -> bool:
+    """Release round 1: check the outer signature (<bundle>.sig) over the whole archive before anything is extracted.
+
+    Found next to a local bundle (or its reassembled parts) or at <bundle URL>.sig. An ng host refuses a bundle
+    without it; a legacy host keeps the old order (extract, then the inner checksums.txt.sig) with a warning."""
+    signature: Path | None = None
+    if _is_url(bundle_source):
+        try:
+            signature = materialize_source(bundle_source + ".sig", work_dir / "downloads", "offline bundle signature", args,
+                                           default_name=archive.name + ".sig", max_bytes=MIB)
+        except Exception:
+            signature = None
+    else:
+        source_path = Path(bundle_source).expanduser()
+        for candidate in (source_path.with_name(archive.name + ".sig"), source_path.with_name(source_path.name + ".sig"),
+                          archive.with_name(archive.name + ".sig")):
+            if candidate.is_file():
+                signature = candidate
+                break
+    if signature is None:
+        if bool(getattr(args, "allow_unsigned_bundle", False)):
+            return False
+        if host_release_line(layout) == "ng":
+            raise RuntimeError(f"No outer signature {archive.name}.sig next to the bundle; this ng host extracts only signed archives.")
+        print(f"WARNING: no outer signature {archive.name}.sig; the archive is extracted before its signature is checked.",
+              file=sys.stderr, flush=True)
+        return False
+    key = _resolve_release_public_key(layout, public_key)
+    if key is None:
+        candidates = ", ".join(str(path) for path in _release_public_key_candidates(layout, public_key))
+        raise RuntimeError(f"No PacketSafari release public key found for the bundle signature. Checked: {candidates}")
+    try:
+        verify_detached_signature(key, archive, signature)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"Bundle signature check failed for {archive.name}; nothing was extracted.") from exc
+    return True
+
+
 def verify_bundle_signature(layout: RuntimeLayout, bundle_dir: Path, *, public_key: str | None, allow_unsigned: bool) -> None:
     checksums = bundle_dir / "checksums.txt"
     signature = bundle_dir / "checksums.txt.sig"
@@ -6442,6 +6480,10 @@ def prepare_offline_bundle(
                 default_name="release-public.pem",
             )
         archive = _materialize_bundle(bundle_path, work_dir)
+        verify_bundle_archive_signature(
+            layout, archive, bundle_source, work_dir, args,
+            public_key=str(release_public_key) if release_public_key else None,
+        )
         bundle_dir = _extract_bundle(archive, work_dir)
         verify_bundle_signature(
             layout,

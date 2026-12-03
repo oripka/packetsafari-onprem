@@ -57,6 +57,12 @@ def write_checksums(root: Path) -> Path:
     return checksums
 
 
+def sign_archive(archive: Path, private_key: Path) -> Path:
+    signature = archive.with_name(archive.name + ".sig")
+    subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out", str(signature), str(archive)], check=True)
+    return signature
+
+
 def sign_checksums(checksums: Path, private_key: Path) -> None:
     subprocess.run(
         ["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out", str(checksums.with_suffix(".txt.sig")), str(checksums)],
@@ -245,6 +251,9 @@ def main() -> int:
         if args.sign_key:
             sign_checksums(checksums, Path(args.sign_key).expanduser())
         create_archive(root, output)
+        if args.sign_key:
+            # Release round 1: outer detached signature over the whole archive, checked BEFORE anything is extracted.
+            sign_archive(output, Path(args.sign_key).expanduser())
         if args.split_size_mb:
             split_file(output, args.split_size_mb)
     print(output)
