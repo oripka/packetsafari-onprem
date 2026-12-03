@@ -757,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(operate_security_content(args), indent=2))
         return 0
     if args.command == "trust":
-        from . import trust as trust_set
+        from packetsafari_onprem import trust as trust_set
         layout = runtime_layout(args.runtime_root, args.container_runtime_root)
         if args.action == "add":
             if not args.key:
