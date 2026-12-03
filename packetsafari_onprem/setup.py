@@ -728,6 +728,7 @@ def step_admin(ctx: SetupContext) -> None:
             command = ["python3", "/app/scripts/create_initial_admin.py", "--email", email, "--username", username, "--password-stdin"]
             manual = f"docker exec -it packetsafari-backend python3 /app/scripts/create_initial_admin.py --email {email}"
         try:
+            # exec-ok: Go set runs /packetsafari-api create-admin (command above); Python set python3
             operations.docker_compose_exec(ctx.layout, service, command, stdin_path=tmp_path, stdout_path=out_path)
             result = json.loads(out_path.read_text(encoding="utf-8") or "{}")
         except Exception as exc:

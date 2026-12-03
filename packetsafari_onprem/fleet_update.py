@@ -328,6 +328,7 @@ def run_online_migration(runtime, journal):
         raise RuntimeError('Saved migration container still exists; inspect it before resuming or aborting')
     print('Generation update: applying reviewed online migrations; old traffic and jobs stay active',
           file=sys.stderr, flush=True)
+    # exec-ok: Python set only (Go migrations run in maintenance via app-init)
     ops.docker_compose_run(None, name('backend', journal['candidate']),
         ['PACKETSAFARI_SKIP_SERVICE_INIT=true', 'python3', '/app/scripts/sql_storage_upgrade.py',
          'online-upgrade', schema['targetRevision'], '--from-revision', schema['fromRevision']],

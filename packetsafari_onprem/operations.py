@@ -3614,8 +3614,16 @@ def _verify_content_pack(pack_dir: Path, public_key: Path) -> dict:
     }
 
 
-def _content_backend_command(layout: RuntimeLayout, args: list[str]) -> dict:
-    command = [*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), "python3", "-m", "packetsafari.common.security_content_channel", *args]
+def _content_backend_command(layout: RuntimeLayout, args: list[str], *, volumes: list[str] | None = None) -> dict:
+    if _runs_go_set(layout):
+        # The Go images have no shell or Python: a one-off app-init container (the api binary, /storage and the env
+        # mounted) runs `packetsafari-api content ...`; the verified pack and key come in as read-only mounts.
+        command = [*_compose_base_command(layout), "run", "--rm", "-T", "--no-deps", "--pull", "never",
+                   "--name", f"packetsafari-ops-content-{os.getpid()}-{secrets.token_hex(4)}",
+                   *[part for volume in volumes or [] for part in ("-v", volume)], "app-init", "content", *args]
+    else:
+        # exec-ok: Python set only (Go set: app-init content above)
+        command = [*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), "python3", "-m", "packetsafari.common.security_content_channel", *args]
     result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=300)
     output = result.stdout.strip()
     try:
@@ -3657,9 +3665,21 @@ def operate_security_content(args) -> dict:
         verified = _verify_content_pack(pack_dir, public_key)
         if action == "check":
             return verified
+        if _runs_go_set(layout):
+            command_args = ["apply", "--pack-dir", "/content-pack", "--public-key", "/content-release-public.pem"]
+            if bool(getattr(args, "allow_downgrade", False)):
+                command_args.append("--allow-downgrade")
+            pack_dir.chmod(0o755)
+            for path in pack_dir.rglob("*"):
+                path.chmod(0o755 if path.is_dir() else 0o644)
+            work.chmod(0o755)
+            activated = _content_backend_command(layout, command_args, volumes=[f"{pack_dir}:/content-pack:ro",
+                                                                                f"{public_key}:/content-release-public.pem:ro"])
+            return {"verified": verified, "activated": activated}
         container_root = f"/tmp/packetsafari-content-{secrets.token_hex(8)}"
         compose = _compose_base_command(layout)
         try:
+            # exec-ok: Python set only (Go set returned above)
             subprocess.run([*compose, "exec", "-T", active_backend_service(layout), "mkdir", "-p", container_root], check=True)
             subprocess.run([*compose, "cp", f"{pack_dir}/.", f"{active_backend_service(layout)}:{container_root}/pack"], check=True)
             subprocess.run([*compose, "cp", str(public_key), f"{active_backend_service(layout)}:{container_root}/release-public.pem"], check=True)
@@ -3668,6 +3688,7 @@ def operate_security_content(args) -> dict:
                 command_args.append("--allow-downgrade")
             activated = _content_backend_command(layout, command_args)
         finally:
+            # exec-ok: Python set only (Go set returned above)
             subprocess.run([*compose, "exec", "-T", active_backend_service(layout), "rm", "-rf", container_root], check=False)
         return {"verified": verified, "activated": activated}
 
@@ -4624,6 +4645,7 @@ def docker_compose_exec(
     stdin_path: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> None:
+    # exec-ok: generic helper; every caller is checked at its own call site
     command = [*_compose_base_command(layout), "exec", "-T"]
     for key, value in (env or {}).items():
         command.extend(["-e", f"{key}={value}"])
@@ -4674,6 +4696,7 @@ def docker_compose_restart(layout: RuntimeLayout, *, services: list[str] | None 
 
 
 def docker_exec_backend(layout: RuntimeLayout, args: list[str]) -> None:
+    # exec-ok: Python set only helper (set_password uses app-init on the Go set)
     subprocess.run([*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), *args], check=True)
 
 
@@ -5548,6 +5571,7 @@ def storage_preflight(args) -> dict:
 
 def _copy_volume_into_directory(layout: RuntimeLayout, volume: str, service: str, container_path: str, target: Path) -> None:
     """Copy one Docker volume's content into a host directory using the image that already mounts it."""
+    # exec-ok: Go set passes storage-init (postgres image: sh, cp), see the caller
     docker_compose_run(
         layout,
         service,
@@ -5690,7 +5714,25 @@ def storage_maintenance_health(layout: RuntimeLayout) -> dict[str, object]:
             "message": "Storage maintenance is unavailable before the runtime is installed.",
         }
 
-    script = """import json
+    if _runs_go_set(layout):
+        # Go set: the worker writes last-maintenance.json beside the deployment state, which is the host's state
+        # directory (bind-mounted); read it on the host, no exec into a shell-less image.
+        receipt = layout.state_dir / "last-maintenance.json"
+        try:
+            d = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else None
+        except (OSError, json.JSONDecodeError):
+            return {"healthy": False, "status": "invalid", "warning": True,
+                    "message": "Storage maintenance receipt is not valid JSON."}
+        if d is not None and not isinstance(d, dict):
+            return {"healthy": False, "status": "invalid", "warning": True,
+                    "message": "Storage maintenance receipt is not a JSON object."}
+        payload = {"status": "missing"} if d is None else {
+            "status": d.get("status"), "apply": d.get("apply"), "startedAt": d.get("started_at"),
+            "finishedAt": d.get("finished_at"), "deleted": d.get("deleted"), "bytesReclaimed": d.get("bytes_reclaimed"),
+            "failedRules": d.get("failed_rules") or [], "partialRules": d.get("partial_rules") or [],
+        }
+    else:
+        script = """import json
 import os
 from pathlib import Path
 state_path = Path(os.environ.get(
@@ -5713,52 +5755,53 @@ else:
         'partialRules': d.get('partial_rules') or [],
     }))
 """
-    try:
-        result = subprocess.run(
-            [
-                *_compose_base_command(layout),
-                "exec",
-                "-T",
-                "backend",
-                "python3",
-                "-c",
-                script,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {
-            "healthy": False,
-            "status": "unavailable",
-            "warning": True,
-            "message": f"Storage maintenance receipt could not be read: {exc}",
-        }
-    if result.returncode != 0:
-        return {
-            "healthy": False,
-            "status": "unavailable",
-            "warning": True,
-            "message": "Storage maintenance receipt could not be read from the backend container.",
-        }
-    try:
-        payload = json.loads(result.stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError):
-        return {
-            "healthy": False,
-            "status": "invalid",
-            "warning": True,
-            "message": "Storage maintenance receipt is not valid JSON.",
-        }
-    if not isinstance(payload, dict):
-        return {
-            "healthy": False,
-            "status": "invalid",
-            "warning": True,
-            "message": "Storage maintenance receipt is not a JSON object.",
-        }
+        try:
+            result = subprocess.run(
+                [
+                    *_compose_base_command(layout),
+                    # exec-ok: Python set only (Go set reads the receipt on the host above)
+                    "exec",
+                    "-T",
+                    "backend",
+                    "python3",
+                    "-c",
+                    script,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "healthy": False,
+                "status": "unavailable",
+                "warning": True,
+                "message": f"Storage maintenance receipt could not be read: {exc}",
+            }
+        if result.returncode != 0:
+            return {
+                "healthy": False,
+                "status": "unavailable",
+                "warning": True,
+                "message": "Storage maintenance receipt could not be read from the backend container.",
+            }
+        try:
+            payload = json.loads(result.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            return {
+                "healthy": False,
+                "status": "invalid",
+                "warning": True,
+                "message": "Storage maintenance receipt is not valid JSON.",
+            }
+        if not isinstance(payload, dict):
+            return {
+                "healthy": False,
+                "status": "invalid",
+                "warning": True,
+                "message": "Storage maintenance receipt is not a JSON object.",
+            }
 
     runtime_env = parse_env_file(layout.runtime_env_path)
     sizing_env = parse_env_file(layout.runtime_sizing_env_path)
@@ -6852,6 +6895,7 @@ def run_target_migrations(layout: RuntimeLayout) -> None:
         docker_compose_run(layout, "app-init", ["init"], log_output=True)
         return
     docker_compose_up(layout, services=["postgres", "redis"], pull_policy="never")
+    # exec-ok: Python set only (Go set: app-init init above)
     docker_compose_run(
         layout,
         "backend",
@@ -6937,6 +6981,7 @@ except Exception as exc:
     raise
 """
     result = subprocess.run(
+        # exec-ok: Python set only (Go set returns the api health probe above)
         [*_compose_base_command(layout), "exec", "-T", active_runtime_service(layout, "agent-stream-gateway"), "python3", "-c", probe],
         check=False,
         text=True,
@@ -7174,6 +7219,7 @@ except Exception as exc:
         if result.returncode != 0:
             return {"ok": False, "error": result.stderr.strip() or "packet_engine_health_failed"}
         return {"ok": True, "status": 200}
+    # exec-ok: Python engine image only (Rust engine: packet-engine gateway --health above)
     command = [*_compose_base_command(layout), "exec", "-T", container, "python3", "-c", probe]
     try:
         result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=30)
@@ -7243,6 +7289,7 @@ except Exception as exc:
     print(json.dumps({"ok": False, "error": str(exc)}))
     sys.exit(1)
 """.strip()
+    # exec-ok: Python set only (doctor skips it on the Go set)
     command = [*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), "python3", "-c", probe]
     try:
         result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=30)
@@ -7273,6 +7320,7 @@ def _backend_python_probe(layout: RuntimeLayout, probe: str, *, timeout: int = 4
     """Run a small Python probe inside the backend container and parse its last JSON line."""
     if not layout.compose_file.exists():
         return {"ok": False, "error": "compose_file_missing"}
+    # exec-ok: Python set only (doctor skips its callers on the Go set)
     command = [*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), "python3", "-c", probe]
     try:
         result = subprocess.run(command, check=False, text=True, capture_output=True, timeout=timeout)
@@ -7338,6 +7386,7 @@ def _go_airgapped_isolation_probe(layout: RuntimeLayout, runtime_env: dict[str, 
         image = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}}", "packetsafari-postgres"],
                                check=True, capture_output=True, text=True, timeout=20).stdout.strip()
         result = subprocess.run(
+            # exec-ok: bash from the postgres image in the app's network namespace
             ["docker", "run", "--rm", "--network", "container:packetsafari-app", "--entrypoint", "bash",
              "--user", "999:999", "--cap-drop", "ALL", "--read-only", "--security-opt", "no-new-privileges",
              "-e", f"PROXY_HOST={proxy.hostname or 'egress-proxy'}", "-e", f"PROXY_PORT={proxy.port or 10000}",
@@ -7592,6 +7641,18 @@ def doctor_deployment(args) -> dict:
         # the Go images have no shell or Python. Reported, not hidden, until a Go probe exists.
         add_check("intelligence_updates", True, status="not_checked", warning=True,
                   message="Intelligence update state is not checked for the Go service set yet.")
+        # The active security-content generation (embedded pack from app-init, or an offline `content apply`).
+        try:
+            content = _content_backend_command(layout, ["status"])
+            active = content.get("active") if isinstance(content.get("active"), dict) else {}
+            sequence = int(active.get("sequence") or 0)
+            content_ok = str(content.get("status") or "") != "error" and sequence > 0
+            add_check("security_content", content_ok, sequence=sequence, version=str(active.get("version") or ""),
+                      channel=str(active.get("channel") or ""), rollbackAvailable=bool(content.get("rollback_available")),
+                      message=(f"Security content sequence {sequence}, version {active.get('version') or '?'}"
+                               if content_ok else f"No active security content ({content.get('last_error') or content.get('status')})"))
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            add_check("security_content", False, error=str(exc)[:300])
     else:
         intelligence = _backend_intelligence_probe(layout)
         add_check("intelligence_updates", bool(intelligence.get("ok")), **intelligence)
@@ -8325,8 +8386,22 @@ def show_initial_admin_command(*, email: str = "admin@example.com", layout: Runt
 
 
 def set_password(args) -> dict:
+    layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+    if _runs_go_set(layout):
+        # Go set: `packetsafari-api set-password` in a one-off app-init container; the password goes over stdin,
+        # never onto a command line inside the container. Every session of the user is signed out.
+        result = subprocess.run(
+            [*_compose_base_command(layout), "run", "--rm", "-T", "--no-deps", "--pull", "never",
+             "--name", f"packetsafari-ops-password-{os.getpid()}-{secrets.token_hex(4)}",
+             "app-init", "set-password", "-username", str(args.username), "-password-stdin"],
+            input=f"{args.password}\n", check=False, capture_output=True, text=True, timeout=120,
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr.strip() or result.stdout.strip() or "set-password failed").splitlines()[-1])
+        return {"message": f"Password updated for {args.username}; all sessions signed out."}
+    # exec-ok: Python set only (Go set: app-init set-password above)
     docker_exec_backend(
-        runtime_layout(args.runtime_root, args.container_runtime_root),
+        layout,
         [
             "python3",
             "/app/packetsafari/maintenance/set_new_password.py",

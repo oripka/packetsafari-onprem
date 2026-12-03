@@ -488,6 +488,10 @@ def main() -> int:
     )
     parser.add_argument("--split-size-mb", type=int, default=0)
     args = parser.parse_args()
+    # The tooling must not run shell tools inside the shell-less Go images (gate run 9): fail before building.
+    check = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "check_container_exec.py")])
+    if check.returncode != 0:
+        return 1
 
     if args.skip_build:
         raise SystemExit(
