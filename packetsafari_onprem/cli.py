@@ -261,7 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Backup policy. Defaults to inline for onprem and require-recent for saas.",
     )
     upgrade.add_argument("--ignore-storage-preflight", action="store_true", help="Continue even when the free-space check before download fails.")
-    upgrade.add_argument("--channel", default="stable", help="Release channel for default connected upgrade discovery.")
+    upgrade.add_argument("--channel", default=None, help="(default: the installed release's channel, else stable) Release channel for default connected upgrade discovery.")
     upgrade.add_argument("--platform", default=None, help="Release platform for default connected upgrade discovery (default: detected from the host).")
     upgrade.add_argument(
         "--manifest-url",
@@ -369,7 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Deployment profile. Defaults to the active installed profile.",
     )
     update.add_argument("--ignore-storage-preflight", action="store_true", help="Continue even when the free-space check before download fails.")
-    update.add_argument("--channel", default="stable", help="Release channel for default update discovery.")
+    update.add_argument("--channel", default=None, help="(default: the installed release's channel, else stable) Release channel for default update discovery.")
     update.add_argument("--platform", default=None, help="Release platform for default update discovery (default: detected from the host).")
     update.add_argument(
         "--manifest-url",

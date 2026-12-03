@@ -231,6 +231,7 @@ def write_manifest(
     *,
     platform: str,
     security_content: dict[str, object],
+    release_line: str = "ng",
 ) -> Path:
     tooling_version_path = REPO_ROOT / "VERSION"
     tooling_version = tooling_version_path.read_text(encoding="utf-8").strip() if tooling_version_path.exists() else "local"
@@ -241,6 +242,10 @@ def write_manifest(
         "gitBranch": git_value(app_root, ["branch", "--show-current"]),
         "builtAt": datetime.now(timezone.utc).isoformat(),
         "configSchemaVersion": 1,
+        # Release round 1: format of this manifest (tooling refuses formats it does not know) and the release line
+        # ("ng" = the new on-prem line; hosts without a line marker are legacy and are never upgraded into ng).
+        "manifestFormat": 2,
+        "releaseLine": release_line,
         "platform": platform,
         "configurationCatalog": configuration_catalog(app_root),
         "requiredEnv": required_onprem_env(app_root),
@@ -402,6 +407,7 @@ def main() -> int:
     parser.add_argument("--app-root", default=str(REPO_ROOT.parent / "packetsafari"))
     parser.add_argument("--version")
     parser.add_argument("--channel", default="local")
+    parser.add_argument("--release-line", default="ng", choices=["ng"], help="Release line recorded in the manifest (on-prem ng line).")
     parser.add_argument("--output-dir")
     parser.add_argument("--platform", default=default_docker_platform(), help="Image platform to build, defaults to native host architecture or DOCKER_PLATFORM.")
     parser.add_argument("--wireshark-cache-bust", default="local-release", help="Ignored: no image builds Wireshark any more (kept for old command lines).")
@@ -500,6 +506,7 @@ def main() -> int:
         images,
         platform=args.platform,
         security_content=security_content,
+        release_line=args.release_line,
     )
     notes = output_dir / "release-notes.md"
     if not notes.exists():

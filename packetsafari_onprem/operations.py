@@ -2363,6 +2363,54 @@ def _current_release_version(layout: RuntimeLayout) -> str:
     return state_version or _release_version(layout.release_manifest_path)
 
 
+SUPPORTED_MANIFEST_FORMAT = 2
+RELEASE_LINE_MARKER = "release-line"
+
+
+def manifest_release_line(manifest: dict) -> str:
+    return str(manifest.get("releaseLine") or "legacy").strip() or "legacy"
+
+
+def host_release_line(layout: RuntimeLayout) -> str:
+    """The host's release line from its marker; no marker means legacy (never upgraded into ng)."""
+    marker = layout.state_dir / RELEASE_LINE_MARKER
+    try:
+        return marker.read_text(encoding="utf-8").strip() or "legacy"
+    except FileNotFoundError:
+        return "legacy"
+
+
+def write_release_line_marker(layout: RuntimeLayout, manifest: dict) -> str:
+    line = manifest_release_line(manifest)
+    if line != "legacy":
+        marker = layout.state_dir / RELEASE_LINE_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(line + "\n", encoding="utf-8")
+        marker.chmod(0o644)
+    return line
+
+
+def validate_manifest_format(manifest: dict) -> None:
+    fmt = int(manifest.get("manifestFormat") or 1)
+    if fmt > SUPPORTED_MANIFEST_FORMAT:
+        raise RuntimeError(
+            f"Release manifest format {fmt} is newer than this tooling understands ({SUPPORTED_MANIFEST_FORMAT}). "
+            "Update packetsafari-ops from this release's bundle first."
+        )
+
+
+def validate_release_line(layout: RuntimeLayout, manifest: dict, *, profile: str) -> None:
+    """Release round 1 legacy guard: an upgrade never crosses release lines (outside SaaS, which is untouched)."""
+    if profile == "saas":
+        return
+    host, target = host_release_line(layout), manifest_release_line(manifest)
+    if host != target:
+        raise RuntimeError(
+            f"This host is on the {host} release line and the release is on the {target} line; upgrade never crosses "
+            "lines. A legacy host moves to ng only by a fresh install with backup and restore."
+        )
+
+
 def validate_upgrade_path(layout: RuntimeLayout, manifest: dict, *, profile: str = "") -> None:
     current = _current_release_version(layout)
     target = str(manifest.get("version") or "").strip()
@@ -4577,15 +4625,25 @@ def _update_manifest_source(args, layout: RuntimeLayout) -> str:
         if value:
             return value
     active_manifest = _read_json(layout.release_manifest_path, {})
+    profile = _requested_or_active_profile(args, layout)
+    line = host_release_line(layout) if profile != "saas" else "legacy"
     update_value = str((active_manifest.get("update") or {}).get("manifestUrl") or "").strip()
     if update_value:
+        # Release round 1: an ng host never follows a manifest URL into the legacy channel tree.
+        if line == "ng" and "/channels/onprem/" in update_value:
+            raise RuntimeError(f"The installed release points updates at the legacy channel tree ({update_value}); "
+                               "this ng host refuses it. Pass --manifest-url for an ng release.")
         return update_value
-    profile = _requested_or_active_profile(args, layout)
-    channel = str(getattr(args, "channel", "") or active_manifest.get("channel") or "stable").strip()
-    platform = str(getattr(args, "platform", "") or detect_release_platform()).strip()
     if profile == "saas":
+        channel = str(getattr(args, "channel", "") or "stable").strip()
+        platform = str(getattr(args, "platform", "") or DEFAULT_UPDATE_PLATFORM).strip()
         bucket = str(os.getenv("PACKETSAFARI_SAAS_UPDATE_BUCKET") or DEFAULT_SAAS_UPDATE_BUCKET).strip()
         return f"s3://{bucket}/channels/{profile}/{channel}/{platform}/release-manifest.json"
+    # Channel: explicit flag, else the installed release's channel (an operator on "beta" stays on beta).
+    channel = str(getattr(args, "channel", "") or active_manifest.get("channel") or "stable").strip()
+    platform = str(getattr(args, "platform", "") or detect_release_platform()).strip()
+    if line == "ng":
+        profile = f"{profile}-ng"
     base = str(
         os.getenv("PACKETSAFARI_UPDATE_BASE_URL")
         or os.getenv("PACKETSAFARI_RELEASE_CHANNEL_BASE_URL")
@@ -5165,6 +5223,9 @@ def install_release(args) -> dict:
         if release_public_key_path.exists() and not layout.release_public_key_path.exists():
             shutil.copy2(release_public_key_path, layout.release_public_key_path)
 
+        install_manifest = _read_json(layout.release_manifest_path, {})
+        validate_manifest_format(install_manifest)
+        write_release_line_marker(layout, install_manifest)
         storage = prepare_install_storage(layout, args)
         logging_values = resolve_logging_values(args)
         write_runtime_env(
@@ -7484,6 +7545,8 @@ def upgrade_release(args) -> dict:
             validate_manifest_profile(manifest, expected_profile=profile)
             maybe_self_update_tooling(args, layout, manifest)
             validate_tooling_requirement(manifest)
+            validate_manifest_format(manifest)
+            validate_release_line(layout, manifest, profile=profile)
             validate_upgrade_path(layout, manifest, profile=profile)
             if profile == "onprem":
                 verify_license_allows_release(layout, manifest)
