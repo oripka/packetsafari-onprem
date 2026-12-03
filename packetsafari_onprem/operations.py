@@ -95,6 +95,11 @@ BACKUP_SNAPSHOT_NAME = re.compile(r"[0-9]{8}-[0-9]{6}")
 DOCTOR_STARTUP_GRACE_CHECKS = frozenset({
     "security_queue_consumer",
     "intelligence_updates",
+    # Reachability right after `compose up`: the frontend and app refuse or reset connections for some seconds while
+    # they start; setup's readiness wait failed on the first poll (gaia drill 3 Dec 2026). Still bounded by the timeout.
+    "backend_health",
+    "backend_config_info",
+    "frontend_runtime_config",
 })
 AUTO_GENERATED_UPGRADE_ENV_KEYS = frozenset({
     "AI_AGENT_STREAM_TICKET_SECRET",
