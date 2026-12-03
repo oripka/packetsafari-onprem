@@ -362,7 +362,8 @@ def create_onprem_archive(output_dir: Path) -> Path:
 BOOTSTRAP_KEY_PLACEHOLDER = "@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@"
 
 
-def write_bootstrap_files(output_dir: Path, *, release_public_key: Path | None = None, release_private_key: Path | None = None) -> None:
+def write_bootstrap_files(output_dir: Path, *, release_public_key: Path | None = None, release_private_key: Path | None = None,
+                          release_version: str = "") -> None:
     # Release round 1: this release's public key is pinned inside bootstrap.sh, and bootstrap-manifest.json is signed,
     # so bootstrap runs nothing whose checksum does not come from a signed file.
     script = (REPO_ROOT / "bootstrap.sh").read_text(encoding="utf-8")
@@ -378,9 +379,13 @@ def write_bootstrap_files(output_dir: Path, *, release_public_key: Path | None =
     else:
         (output_dir / "VERSION").write_text("local\n", encoding="utf-8")
         version = "local"
+    if release_version:
+        # `--release-url` resolves the bundle name from RELEASE (VERSION is the tooling version).
+        (output_dir / "RELEASE").write_text(release_version + "\n", encoding="utf-8")
     manifest = {
         "schemaVersion": 1,
         "toolingVersion": version,
+        "releaseVersion": release_version,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "files": {
             "packetsafari-onprem.tar.gz": {
@@ -577,7 +582,8 @@ def main() -> int:
         bundle_args.extend(["--split-size-mb", str(args.split_size_mb)])
     run(bundle_args)
 
-    write_bootstrap_files(output_dir, release_public_key=release_public_key, release_private_key=release_private_key)
+    write_bootstrap_files(output_dir, release_public_key=release_public_key, release_private_key=release_private_key,
+                          release_version=version)
     install_notes = write_install_notes(output_dir, f"packetsafari-{version}-offline.tar.zst", version=version, platform=args.platform, dev_license=dev_license)
 
     print(json.dumps({

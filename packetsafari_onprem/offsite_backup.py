@@ -639,6 +639,68 @@ WantedBy=timers.target
             "next": f"`systemctl list-timers {TIMER_NAME}` shows the next run; `journalctl -u {SERVICE_NAME}` shows the output."}
 
 
+LOCAL_SERVICE_NAME = "packetsafari-local-backup.service"
+LOCAL_TIMER_NAME = "packetsafari-local-backup.timer"
+LOCAL_DEFAULT_TIME = "02:30"
+LOCAL_DEFAULT_KEEP = 7
+
+
+def schedule_local(layout, *, at: str = "", keep: int = 0, disable: bool = False) -> dict:
+    """Nightly full local backup (setup default: on, 02:30, keep 7). Pauses the application for the dump (about 20 s on
+    the drill host). Only backups this schedule made are pruned; upgrade snapshots (the rollback point) never are."""
+    service, timer = SYSTEMD_DIR / LOCAL_SERVICE_NAME, SYSTEMD_DIR / LOCAL_TIMER_NAME
+    if not shutil.which("systemctl"):
+        raise RuntimeError("systemd is not available on this host; schedule `packetsafari-ops backup --scheduled` yourself.")
+    if disable:
+        subprocess.run(["systemctl", "disable", "--now", LOCAL_TIMER_NAME], check=False, capture_output=True)
+        for path in (timer, service):
+            if path.exists():
+                path.unlink()
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        return {"status": "disabled"}
+    at = str(at or LOCAL_DEFAULT_TIME).strip()
+    keep = int(keep or LOCAL_DEFAULT_KEEP)
+    if not TIME_PATTERN.fullmatch(at):
+        raise RuntimeError("--time must be HH:MM in 24-hour form, for example 02:30.")
+    if keep < 1:
+        raise RuntimeError("--keep must be at least 1.")
+    service.write_text(f"""# Managed by packetsafari-ops. Change it with `packetsafari-ops backup schedule`.
+[Unit]
+Description=PacketSafari local backup
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart={layout.wrapper_path} --runtime-root {layout.runtime_root} backup --scheduled --keep {keep}
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+""", encoding="utf-8")
+    timer.write_text(f"""# Managed by packetsafari-ops. Change it with `packetsafari-ops backup schedule`.
+[Unit]
+Description=PacketSafari local backup, daily at {at}
+
+[Timer]
+OnCalendar=*-*-* {at}:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""", encoding="utf-8")
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", LOCAL_TIMER_NAME], check=True)
+    return {"status": "scheduled", "time": at, "keep": keep, "timer": str(timer)}
+
+
+def local_schedule_status() -> dict:
+    timer = SYSTEMD_DIR / LOCAL_TIMER_NAME
+    if not timer.exists():
+        return {"scheduled": False}
+    match = re.search(r"OnCalendar=\*-\*-\* (\d\d:\d\d)", timer.read_text(encoding="utf-8"))
+    keep = re.search(r"--keep (\d+)", (SYSTEMD_DIR / LOCAL_SERVICE_NAME).read_text(encoding="utf-8")) if (SYSTEMD_DIR / LOCAL_SERVICE_NAME).exists() else None
+    return {"scheduled": True, "time": match.group(1) if match else "", "keep": int(keep.group(1)) if keep else None}
+
+
 def health(layout) -> dict:
     """Summary for `status` and `doctor`. Never raises and never contacts the repository."""
     config = read_config(layout)

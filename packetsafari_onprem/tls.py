@@ -322,6 +322,26 @@ def _wait_for_certificate(https_port: int, hostname: str, *, seconds: float, ser
         time.sleep(2)
 
 
+def make_self_signed(layout, hostname: str) -> tuple[Path, Path]:
+    """A certificate made on this host for ``hostname`` (plus this host's addresses), valid 825 days. It is the setup
+    default so the first install is HTTPS at once; replace it with your own (`tls enable --mode files`) or ACME later."""
+    directory = tls_dir(layout) / "self-signed"
+    directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    names = [f"DNS:{hostname}"]
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(socket.gethostname(), None)}
+    except OSError:
+        addresses = set()
+    names += [f"IP:{a}" for a in sorted(addresses) if ":" not in a and not a.startswith("127.")]
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "825", "-subj", f"/CN={hostname}",
+                    "-addext", "subjectAltName=" + ",".join(names), "-addext", "extendedKeyUsage=serverAuth",
+                    "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+    os.chmod(key, 0o600)
+    return cert, key
+
+
 def enable(layout, *, mode: str, hostname: str, cert: str = "", key: str = "", email: str = "", accept_tos: bool = False,
            acme_directory: str = "", acme_ca: str = "", http_port: int = 80, https_port: int = 443,
            restart=None, say=print) -> dict:
@@ -329,8 +349,12 @@ def enable(layout, *, mode: str, hostname: str, cert: str = "", key: str = "", e
     hostname = str(hostname or "").strip().lower()
     if not _HOSTNAME.match(hostname):
         raise TlsError("Give the host name users type in the browser with --hostname (for example packetsafari.example.org).")
-    if mode not in {"files", "acme"}:
-        raise TlsError("--mode must be files or acme.")
+    if mode not in {"files", "acme", "self-signed"}:
+        raise TlsError("--mode must be files, acme or self-signed.")
+    self_signed = mode == "self-signed"
+    if self_signed:
+        generated = make_self_signed(layout, hostname)
+        cert, key, mode = str(generated[0]), str(generated[1]), "files"
     _preflight(layout, http_port=http_port, https_port=https_port)
     env_before = parse_env_file(layout.runtime_env_path)
     values = dict(env_before)
@@ -441,9 +465,9 @@ def enable(layout, *, mode: str, hostname: str, cert: str = "", key: str = "", e
         kept.unlink(missing_ok=True)
     state_path(layout).parent.mkdir(parents=True, exist_ok=True)
     state_path(layout).write_text(json.dumps({
-        "mode": mode, "hostname": hostname, "httpsPort": https_port, "httpPort": http_port,
+        "mode": mode, "selfSigned": self_signed, "hostname": hostname, "httpsPort": https_port, "httpPort": http_port,
         "enabledAt": datetime.now(timezone.utc).isoformat(), "previous": previous}, indent=2) + "\n", encoding="utf-8")
-    return {"mode": mode, "hostname": hostname, "publicUrl": public_url, "certificate": served or info,
+    return {"mode": mode, "selfSigned": self_signed, "hostname": hostname, "publicUrl": public_url, "certificate": served or info,
             "restarted": restart is not None, "urlChanged": url_changed}
 
 
@@ -486,9 +510,10 @@ def add_parser(subparsers) -> None:
                     "  packetsafari-ops tls status",
         formatter_class=__import__("argparse").RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["status", "enable", "disable"])
-    parser.add_argument("--mode", choices=["files", "acme"],
+    parser.add_argument("--mode", choices=["files", "acme", "self-signed"],
                         help="files: your own certificate (internal CA, air-gapped). acme: obtained and renewed automatically "
-                             "(Let's Encrypt, or an internal ACME authority).")
+                             "(Let's Encrypt, or an internal ACME authority). self-signed: made on this host (the setup default; "
+                             "browsers warn until you install your own).")
     parser.add_argument("--hostname", help="The host name users type in the browser.")
     parser.add_argument("--cert", help="files: PEM certificate, server certificate first, then the chain.")
     parser.add_argument("--key", help="files: PEM private key without a passphrase.")
@@ -529,7 +554,8 @@ def run(args) -> int:
             show(result, result["message"])
             return 0
         if not args.mode:
-            raise TlsError("Choose --mode files (your own certificate) or --mode acme (automatic, for example Let's Encrypt).")
+            raise TlsError("Choose --mode files (your own certificate), --mode acme (automatic, for example Let's Encrypt) "
+                           "or --mode self-signed (made on this host).")
         result = enable(layout, mode=args.mode, hostname=args.hostname or "", cert=args.cert or "", key=args.key or "",
                         email=args.email or "", accept_tos=bool(args.accept_tos), acme_directory=args.acme_directory,
                         acme_ca=args.acme_ca, http_port=args.http_port, https_port=args.https_port,

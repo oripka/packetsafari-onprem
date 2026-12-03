@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 if __package__ in {None, ""}:
@@ -34,6 +35,7 @@ if __package__ in {None, ""}:
         configuration_overview,
         install_release,
         backup_now,
+        restore_local_backup,
         storage_migrate,
         storage_preflight,
         storage_show,
@@ -73,6 +75,7 @@ else:
         configuration_overview,
         install_release,
         backup_now,
+        restore_local_backup,
         storage_migrate,
         storage_preflight,
         storage_show,
@@ -202,7 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    backup.add_argument("target", nargs="?", choices=["offsite"], help="Omit for a full local backup.")
+    backup.add_argument("target", nargs="?", choices=["offsite", "run", "schedule", "restore"],
+                        help="Omit for a full local backup; `restore` and `schedule` act on local backups; `offsite <action>` on the off-site copy.")
     backup.add_argument("action", nargs="?", choices=["setup", "run", "schedule", "status", "list", "verify", "restore"])
     backup.add_argument("--repository", help="restic repository, e.g. sftp:u123@u123.your-storagebox.de:packetsafari or s3:https://host/bucket/path.")
     backup.add_argument("--ssh-port", type=int, help="SSH port of an sftp repository (Hetzner Storage Box: 23).")
@@ -212,6 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("--disable", action="store_true", help="With `schedule`: remove the nightly timer.")
     backup.add_argument("--id", help="Backup id for verify/restore (default: the latest complete backup).")
     backup.add_argument("--yes", action="store_true", help="Confirm `restore`, which replaces live data.")
+    backup.add_argument("--keep", type=int, help="Local `schedule`: backups to keep (default 7); with --scheduled: prune to this many.")
+    backup.add_argument("--scheduled", action="store_true", help="Mark this local backup as made by the nightly schedule (pruned by --keep).")
     backup.add_argument("--json", action="store_true")
 
     setup = subparsers.add_parser("setup", help="Guided first-time configuration: URL, identity, mail, AI endpoint, administrator. Resumable.")
@@ -230,6 +236,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--profile", choices=["onprem", "saas"], default="onprem")
     doctor.add_argument("--manifest", help="Release manifest to use for required env checks. Defaults to the active manifest.")
     doctor.add_argument("--api-base-url")
+    doctor.add_argument("--json", action="store_true", help="Full JSON (the default when not on a terminal).")
 
     from packetsafari_onprem import tls as tls_commands
     tls_commands.add_parser(subparsers)
@@ -247,6 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
     source = upgrade.add_mutually_exclusive_group()
     source.add_argument("--manifest", help="Connected upgrade release manifest path or URL.")
     source.add_argument("--bundle", help="Air-gapped offline bundle path or URL (.tar.zst, or local split .part-* files).")
+    source.add_argument("--release-url", help="Release address: upgrades to the bundle published there (URL/RELEASE).")
     add_bundle_args(upgrade)
     add_download_args(upgrade)
     upgrade.add_argument(
@@ -284,6 +292,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Acknowledge an unbacked non-interactive upgrade. Interactive execution asks for confirmation instead.",
     )
+    upgrade.add_argument("--yes", action="store_true", help="Confirm the upgrade plan without a prompt (needed without a terminal).")
+    upgrade.add_argument("--dry-run", action="store_true", help="Run every check, print the plan, change nothing.")
     upgrade.add_argument("--health-timeout", type=int, default=180)
     upgrade.add_argument("--maintenance", action="store_true", help="Allow schema/shared-service maintenance (already the default for onprem). Activated generations pause ingress and drain work first; initial bootstrap may interrupt work.")
     upgrade.add_argument("--skip-health-check", action="store_true")
@@ -395,6 +405,8 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--maintenance", action="store_true", help="Allow schema/shared-service maintenance (already the default for onprem). Activated generations pause ingress and drain work first; initial bootstrap may interrupt work.")
     update.add_argument("--activate-deployment-proxy", action="store_true", help="After first-time maintenance, activate the signed deployment proxy; repeat this command to resume activation.")
     update.add_argument("--ingress-policy", type=Path, help="Reviewed JSON ingress policy required with --activate-deployment-proxy.")
+    update.add_argument("--yes", action="store_true", help="Confirm the upgrade plan without a prompt (needed without a terminal).")
+    update.add_argument("--dry-run", action="store_true", help="Run every check, print the plan, change nothing.")
     update.add_argument("--tooling-only", action="store_true", help="Apply only a signed Ops tooling revision for the installed app version, including while activation is pending.")
     update.add_argument(
         "--json",
@@ -619,7 +631,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(storage_migrate(args), indent=2))
         return 0
     if args.command == "backup":
+        if args.target in ("run", "schedule", "restore"):
+            if args.action:
+                parser.error(f"`backup {args.target}` takes no second word; off-site actions are `backup offsite <action>`.")
+            args.action, args.target = args.target, None
         if args.target != "offsite":
+            if args.action == "schedule":
+                from packetsafari_onprem import offsite_backup as _ob
+                layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+                print(json.dumps(_ob.schedule_local(layout, at=args.time or "", keep=args.keep or 0, disable=args.disable), indent=2))
+                return 0
+            if args.action == "restore":
+                print(json.dumps(restore_local_backup(args), indent=2))
+                return 0
+            if args.action not in (None, "run"):
+                print(f"`backup {args.action}` is an off-site action: `packetsafari-ops backup offsite {args.action}`.", file=sys.stderr)
+                return 2
             print(json.dumps(backup_now(args), indent=2))
             return 0
         from packetsafari_onprem import offsite_backup
@@ -672,7 +699,17 @@ def main(argv: list[str] | None = None) -> int:
         from packetsafari_onprem import tls as tls_commands
         return tls_commands.run(args)
     if args.command == "doctor":
-        print(json.dumps(doctor_deployment(args), indent=2))
+        payload = doctor_deployment(args)
+        if sys.stdout.isatty() and not getattr(args, "json", False):
+            checks = [c for c in payload.get("checks") or [] if isinstance(c, dict)]
+            for c in checks:
+                mark = "✓" if c.get("ok") and not c.get("warning") else "!" if c.get("ok") else "✗"
+                text = str(c.get("message") or c.get("error") or c.get("detail") or c.get("hint") or "")[:110]
+                print(f"  {mark} {str(c.get('name', '')).replace('_', ' ')}" + (f"  · {text}" if mark != "✓" and text else ""))
+            bad = [c for c in checks if not c.get("ok")]
+            print(f"{len(checks) - len(bad)}/{len(checks)} checks OK" + ("" if not bad else "; fix the ✗ items (details: --json)."))
+            return 1 if bad else 0
+        print(json.dumps(payload, indent=2))
         return 0
     if args.command == "verify-deployment":
         payload = verify_deployment(args)
@@ -685,6 +722,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(format_healthcheck_report(payload))
         return 0 if payload.get("ok") else 1
+    if args.command == "upgrade" and getattr(args, "release_url", None) and not (args.bundle or args.manifest):
+        base = args.release_url.rstrip("/")
+        with urllib.request.urlopen(f"{base}/RELEASE", timeout=60) as response:
+            release_version = response.read().decode("utf-8").strip()
+        args.bundle = f"{base}/packetsafari-{release_version}-offline.tar.zst"
     if args.command == "upgrade":
         args.human_output = bool(sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty())
         payload = upgrade_release(args)

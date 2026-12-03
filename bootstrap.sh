@@ -13,6 +13,24 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# --release-url URL: one address for everything (signed bootstrap manifest, tooling archive, bundle). Without --bundle or
+# --manifest, install/upgrade use the release's own bundle (URL/packetsafari-<VERSION>-offline.tar.zst).
+RELEASE_URL=""
+PASS_ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release-url) RELEASE_URL="${2:?--release-url needs a URL}"; shift 2 ;;
+    --release-url=*) RELEASE_URL="${1#*=}"; shift ;;
+    *) PASS_ARGS+=("$1"); shift ;;
+  esac
+done
+set -- ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
+if [ -n "${RELEASE_URL}" ]; then
+  RELEASE_URL="${RELEASE_URL%/}"
+  REPO_RAW_BASE="${RELEASE_URL}"
+  ARCHIVE_URL="${RELEASE_URL}/packetsafari-onprem.tar.gz"
+fi
+
 CURL_ARGS=(-fsSL)
 if [ -n "${PACKETSAFARI_ONPREM_BEARER_TOKEN:-}" ]; then
   CURL_ARGS+=(-H "Authorization: Bearer ${PACKETSAFARI_ONPREM_BEARER_TOKEN}")
@@ -209,8 +227,26 @@ if [ -n "$EXPECTED_SHA" ] && [ "$EXPECTED_SHA" != "REPLACE_INSTALL_SHA256" ] && 
   exit 1
 fi
 
+# The key that verified the signed manifest is the release key of this install: put it where the tooling looks
+# (bundle_root()/keys), so `install` needs no --bundle-public-key and seeds the host's trust set from it.
+if [ "${BOOTSTRAP_UNSIGNED:-0}" != "1" ] && [ -s "${TMP_DIR}/release-public.pem" ]; then
+  mkdir -p "${BUNDLE_DIR}/keys"
+  cp "${TMP_DIR}/release-public.pem" "${BUNDLE_DIR}/keys/release-public.pem"
+fi
+
 ACTION="${1:-install}"
 export PYTHONPATH="${BUNDLE_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+
+if [ -n "${RELEASE_URL}" ] && { [ "${ACTION}" = "install" ] || [ "${ACTION}" = "upgrade" ]; }; then
+  case " $* " in
+    *" --bundle "*|*" --bundle="*|*" --manifest "*|*" --manifest="*) ;;
+    *)
+      RELEASE_VERSION="$(curl "${CURL_ARGS[@]}" "${RELEASE_URL}/RELEASE" | tr -d '[:space:]')"
+      [ -n "${RELEASE_VERSION}" ] || { echo "No RELEASE file at ${RELEASE_URL}." >&2; exit 1; }
+      set -- "$@" --bundle "${RELEASE_URL}/packetsafari-${RELEASE_VERSION}-offline.tar.zst"
+      ;;
+  esac
+fi
 
 case "${ACTION}" in
   install|setup|storage|backup|status|doctor|update|upgrade|rollback|tui|tune|onboard|config|iam|diagnostics)

@@ -27,7 +27,7 @@ import urllib.request
 from .api import ApiError, LocalApiClient, detect_api_base_url
 from .prompts import PromptOption, PromptSession
 
-STEP_ORDER = ["host", "deployment", "identity", "mail", "ai", "finalize", "admin", "done"]
+STEP_ORDER = ["host", "deployment", "identity", "mail", "ai", "finalize", "admin", "backup", "done"]
 STEP_TITLES = {
     "host": "Host check",
     "deployment": "Deployment",
@@ -36,6 +36,7 @@ STEP_TITLES = {
     "ai": "AI provider",
     "finalize": "Apply configuration",
     "admin": "Administrator",
+    "backup": "Backups",
     "done": "Summary",
 }
 
@@ -330,6 +331,51 @@ def _check_plain_http_port(url: str) -> None:
                                 "or put your own proxy in front first.")
 
 
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+WEB_ACCESS = [
+    ("self-signed", "HTTPS, certificate made on this host", "Works at once; browsers warn until you install yours: `packetsafari-ops tls enable --mode files`."),
+    ("files", "HTTPS with my certificate files", "PEM certificate (with chain) and key from your CA."),
+    ("acme", "HTTPS from Let's Encrypt or an internal ACME server", "Needs a DNS record and port 80 reachable."),
+    ("loopback", "Plain HTTP on this host only", "For a TLS reverse proxy of your own on this host."),
+    ("http-all", "Plain HTTP on the network (labs only)", "No TLS, no secure cookies; doctor shows it yellow."),
+]
+
+
+def _ask_web_access(ctx: SetupContext) -> str:
+    """Host name + how browsers reach the server. Default: HTTPS with a self-made certificate (secure from the first
+    minute, nothing to type). Older answers files with public_url/http_bind keep working."""
+    if "public_url" in ctx.answers and "web_access" not in ctx.answers:
+        url = ask_text(ctx, "public_url", "Public URL", required=True, validator=_valid_url).rstrip("/")
+        _check_plain_http_port(url)
+        ctx.report["plainHttpBind"] = _decide_plain_http_bind(ctx, url)
+        return url
+    host = ask_text(ctx, "hostname", "Host name users type in the browser", default=_default_hostname().lower(), required=True,
+                    validator=lambda v: None if _HOSTNAME_RE.match(v.lower()) else "Enter a host name such as packetsafari.example.org").lower()
+    web = ask_choice(ctx, "web_access", "How do browsers reach PacketSafari?", WEB_ACCESS, default="self-signed")
+    tls: dict = {"mode": web, "hostname": host}
+    if web == "files":
+        tls["cert"] = ask_text(ctx, "tls_cert", "Certificate file (PEM, chain included)", required=True,
+                               validator=lambda v: None if Path(v).expanduser().is_file() else "File not found.")
+        tls["key"] = ask_text(ctx, "tls_key", "Private key file (PEM, no passphrase)", required=True,
+                              validator=lambda v: None if Path(v).expanduser().is_file() else "File not found.")
+    elif web == "acme":
+        tls["email"] = ask_text(ctx, "acme_email", "Email for expiry warnings", required=True, validator=_valid_email)
+        if not ask_bool(ctx, "acme_accept_tos", "Accept the certificate authority's terms (letsencrypt.org/repository)?", default=False):
+            raise SetupError("ACME needs the terms accepted.", suggestion="Choose another web access option, or accept the terms.")
+    if web in ("self-signed", "files", "acme"):
+        ctx.report["tls"] = tls
+        ctx.report["plainHttpBind"] = "tls"
+        return f"https://{host}"
+    ctx.report.pop("tls", None)
+    if web == "loopback":
+        ctx.report["plainHttpBind"] = "loopback"
+        return ask_text(ctx, "public_url", "Public URL of your own proxy", default=f"https://{host}", required=True,
+                        validator=_valid_url).rstrip("/")
+    _warn("Plain HTTP on all addresses (lab choice, recorded; doctor shows it yellow).")
+    ctx.report["plainHttpBind"] = "all"
+    return f"http://{host}:3000"
+
+
 def step_deployment(ctx: SetupContext) -> None:
     from . import operations
 
@@ -338,12 +384,7 @@ def step_deployment(ctx: SetupContext) -> None:
     if not current_policy:
         env = operations.parse_env_file(ctx.layout.runtime_env_path) if ctx.layout.runtime_env_path.exists() else {}
         current_policy = str(env.get("PACKETSAFARI_CONNECTIVITY_POLICY") or "connected")
-    _say("  The address users type in the browser. Without a TLS proxy of your own, keep http://<host>:3000 here")
-    _say("  and turn HTTPS on afterwards with `sudo packetsafari-ops tls enable` (your certificate, or Let's Encrypt through the egress proxy; off by default).")
-    url = ask_text(ctx, "public_url", "Public URL", default=str(ctx.values.get("APP_BASE_URL") or "") or "http://" + _default_hostname() + ":3000",
-                   required=True, validator=_valid_url).rstrip("/")
-    _check_plain_http_port(url)
-    ctx.report["plainHttpBind"] = _decide_plain_http_bind(ctx, url)
+    url = _ask_web_access(ctx)
     policy = ask_choice(ctx, "connectivity_policy", "How is this server connected?", [
         ("airgapped", "Air-gapped (no internet, ever)", "Internet features are turned off. Updates come from signed bundles."),
         ("restricted", "Restricted (internet only through approved hosts)", "Outbound traffic is allowed to approved hosts only."),
@@ -418,11 +459,17 @@ def apply_plain_http_bind(layout, bind: str) -> None:
 
 
 def _default_hostname() -> str:
+    """The host's own name: the FQDN when it is a real name, else the short host name (never a reverse-DNS
+    *.arpa name or localhost.localdomain)."""
     import socket
     try:
-        return socket.getfqdn() or socket.gethostname()
+        short = socket.gethostname()
+        fqdn = socket.getfqdn()
     except OSError:
         return "localhost"
+    if fqdn and "." in fqdn and not fqdn.endswith(".arpa") and not fqdn.startswith("localhost") and fqdn.split(".")[0] == short.split(".")[0]:
+        return fqdn
+    return short or "localhost"
 
 
 def step_identity(ctx: SetupContext) -> None:
@@ -613,6 +660,18 @@ def _restart_and_wait(ctx: SetupContext) -> None:
     bind = str(ctx.report.get("plainHttpBind") or "")
     if bind:
         apply_plain_http_bind(ctx.layout, bind)
+    tls_choice = ctx.report.get("tls") or {}
+    if tls_choice:
+        from . import tls as tls_commands
+        try:
+            result = tls_commands.enable(ctx.layout, mode=tls_choice["mode"], hostname=tls_choice["hostname"],
+                                         cert=tls_choice.get("cert", ""), key=tls_choice.get("key", ""),
+                                         email=tls_choice.get("email", ""), accept_tos=tls_choice["mode"] == "acme",
+                                         restart=None, say=lambda _t: None)
+        except tls_commands.TlsError as exc:
+            raise SetupError(f"HTTPS could not be configured: {exc}", command="packetsafari-ops tls enable",
+                             suggestion=exc.hint or "Fix the certificate input, then run setup again.") from exc
+        ctx.report["tlsResult"] = {"publicUrl": result["publicUrl"], "selfSigned": bool(result.get("selfSigned"))}
     try:
         operations.docker_compose_up(ctx.layout, pull_policy="never")
     except Exception as exc:
@@ -692,6 +751,22 @@ def step_admin(ctx: SetupContext) -> None:
     ctx.report["admin"] = {"email": email, "username": username}
 
 
+def step_backup(ctx: SetupContext) -> None:
+    from . import offsite_backup
+
+    if ask_bool(ctx, "local_backup", "Back up this server every night at 02:30, keeping 7 (pauses the app ~20 s)?", default=True):
+        try:
+            result = offsite_backup.schedule_local(ctx.layout)
+        except Exception as exc:
+            raise SetupError(f"Scheduling the nightly backup failed: {exc}", command="packetsafari-ops backup schedule",
+                             suggestion="Run that command after setup, or answer no here.") from exc
+        ctx.report["backup"] = {"time": result["time"], "keep": result["keep"]}
+        _ok(f"Nightly local backup at {result['time']}, keeping {result['keep']} · off-site: `packetsafari-ops backup offsite setup`")
+    else:
+        ctx.report["backup"] = {}
+        _warn("No scheduled backup. Run `packetsafari-ops backup` yourself, or `packetsafari-ops backup schedule` later.")
+
+
 def step_done(ctx: SetupContext) -> None:
     doctor = ctx.report.get("doctor") or {}
     ai = ctx.report.get("ai") or {}
@@ -710,15 +785,30 @@ def step_done(ctx: SetupContext) -> None:
     if admin:
         _say(f"  {GREEN}✓{RESET} Administrator {admin.get('email')}")
     data_root = ctx.layout.data_root
+    tls_result = ctx.report.get("tlsResult") or {}
+    backup = ctx.report.get("backup") or {}
+    url = str(tls_result.get("publicUrl") or url)
     _say("")
-    _say(f"  Data: {data_root or 'Docker volumes'} · Backups: {ctx.layout.backup_dir}")
+    _say(f"  Data: {data_root or 'Docker volumes'} · Backups: {ctx.layout.backup_dir}"
+         + (f" (nightly {backup['time']}, keep {backup['keep']})" if backup else " (none scheduled)"))
+    _say("  Logs: journald, 7 days or 2 GB · Audit log: on")
+    if tls_result.get("selfSigned"):
+        _say("  HTTPS: certificate made on this host; browsers warn until you install yours "
+             "(`sudo packetsafari-ops tls enable --mode files --hostname … --cert … --key …`).")
+    answers_path = ctx.layout.state_dir / "setup-answers.json"
+    try:
+        export_answers(ctx, str(answers_path))
+        os.chmod(answers_path, 0o600)
+        _say(f"  Answers (no secrets) saved to {answers_path}: `setup --answers` repeats this install.")
+    except OSError:
+        pass
     _say(f"  Open {BOLD}{url}{RESET} and sign in.")
     _say("")
 
 
 STEP_FUNCTIONS = {
     "host": step_host, "deployment": step_deployment, "identity": step_identity, "mail": step_mail,
-    "ai": step_ai, "finalize": step_finalize, "admin": step_admin, "done": step_done,
+    "ai": step_ai, "finalize": step_finalize, "admin": step_admin, "backup": step_backup, "done": step_done,
 }
 
 
@@ -739,8 +829,16 @@ def _load_answers(path: str) -> dict:
 def export_answers(ctx: SetupContext, path: str) -> None:
     """Non-secret answers in the form `--answers` accepts. Secrets are left blank."""
     values = ctx.values
+    tls = ctx.report.get("tls") or {}
+    bind = str(ctx.report.get("plainHttpBind") or "")
+    web = tls.get("mode") or {"loopback": "loopback", "all": "http-all"}.get(bind, "")
+    host = tls.get("hostname") or (urlsplit(str(values.get("APP_BASE_URL", ""))).hostname or "")
     answers = {
-        "public_url": values.get("APP_BASE_URL", ""),
+        **({"hostname": host, "web_access": web} if web else {}),
+        **({"tls_cert": tls.get("cert", ""), "tls_key": tls.get("key", "")} if web == "files" else {}),
+        **({"acme_email": tls.get("email", ""), "acme_accept_tos": True} if web == "acme" else {}),
+        **({"public_url": values.get("APP_BASE_URL", "")} if web in ("loopback", "") else {}),
+        "local_backup": bool(ctx.report.get("backup")),
         "connectivity_policy": values.get("PACKETSAFARI_CONNECTIVITY_POLICY", "connected"),
         "identity_mode": "oidc" if values.get("PACKETSAFARI_IDENTITY_SSO_ENABLED") and values.get("PACKETSAFARI_IDENTITY_SSO_PROTOCOL") == "oidc"
         else "saml" if values.get("PACKETSAFARI_IDENTITY_SSO_ENABLED") else "local",

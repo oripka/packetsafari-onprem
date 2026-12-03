@@ -5618,9 +5618,22 @@ def backup_now(args) -> dict:
             docker_compose_up(layout, pull_policy="never")
         write_helper_status(layout, status="ok", message=f"Backup written to {snapshot_dir}.")
     snapshot = _read_json(snapshot_dir / "snapshot.json", {})
+    pruned: list[str] = []
+    if getattr(args, "scheduled", False):
+        snapshot["purpose"] = "scheduled"
+        _write_json(snapshot_dir / "snapshot.json", snapshot)
+        keep = int(getattr(args, "keep", 0) or 0)
+        if keep > 0:
+            # Only backups the nightly schedule made; upgrade snapshots (rollback points) and manual backups stay.
+            scheduled = sorted(path.parent for path in layout.backup_dir.glob("*/snapshot.json")
+                               if _read_json(path, {}).get("purpose") == "scheduled")
+            for old in scheduled[:-keep]:
+                shutil.rmtree(old, ignore_errors=True)
+                pruned.append(old.name)
     return {
         "status": "ok",
         "snapshot": str(snapshot_dir),
+        "pruned": pruned,
         "artifacts": snapshot.get("dataArtifacts", {}),
         "message": f"Backup written to {snapshot_dir}. Copy that directory and {layout.runtime_root}/env off the host.",
     }
@@ -6439,6 +6452,42 @@ def restore_snapshot(layout: RuntimeLayout, snapshot_dir: Path, *, restore_data:
         restore_extra_data(layout, snapshot_dir)
     if restart_services:
         docker_compose_up(layout, pull_policy="never")
+
+
+def restore_local_backup(args) -> dict:
+    """`backup restore [--id ID] [--yes]`: put a local snapshot back (database, captures, runtime metadata)."""
+    layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+    wanted = str(getattr(args, "id", "") or "").strip()
+    if wanted:
+        snapshot_dir = layout.backup_dir / wanted
+        if not (snapshot_dir / "snapshot.json").exists():
+            raise RuntimeError(f"No local backup {wanted} under {layout.backup_dir}. List them: ls {layout.backup_dir}")
+    else:
+        snapshot_dir = latest_snapshot_dir(layout)
+        if snapshot_dir is None:
+            raise RuntimeError(f"No local backup under {layout.backup_dir}. Take one first: packetsafari-ops backup")
+    meta = _read_json(snapshot_dir / "snapshot.json", {})
+    if not meta.get("dataArtifacts"):
+        raise RuntimeError(f"Backup {snapshot_dir.name} holds runtime metadata only (no database/captures); "
+                           "pick a full backup with --id.")
+    source = str(meta.get("sourceRelease") or "")
+    installed = _current_release_version(layout)
+    if source and installed and _release_order_key(source) > _release_order_key(installed):
+        raise RuntimeError(f"Backup {snapshot_dir.name} was taken on release {source}; this host runs {installed}. "
+                           f"Install {source} or newer first, then restore.")
+    print(f"Restore plan: backup {snapshot_dir.name} (release {source or 'unknown'}) replaces the database and "
+          f"capture storage of this host (release {installed or 'unknown'}); services restart.")
+    if not getattr(args, "yes", False):
+        if not sys.stdin.isatty():
+            raise RuntimeError("Not on a terminal: add --yes to confirm the restore.")
+        answer = input("Restore now? [y/N] ").strip().lower()
+        if answer not in ("y", "yes"):
+            return {"status": "cancelled", "id": snapshot_dir.name}
+    with upgrade_lock(layout):
+        write_helper_status(layout, status="restoring", message=f"Restoring local backup {snapshot_dir.name}.")
+        restore_snapshot(layout, snapshot_dir, restore_data=True)
+        write_helper_status(layout, status="ok", message=f"Restored local backup {snapshot_dir.name}.")
+    return {"status": "restored", "id": snapshot_dir.name, "sourceRelease": source, "snapshot": str(snapshot_dir)}
 
 
 def latest_snapshot_dir(layout: RuntimeLayout) -> Path | None:
@@ -7828,6 +7877,8 @@ def upgrade_release(args) -> dict:
             validate_release_line(layout, manifest, profile=profile)
             validate_upgrade_path(layout, manifest, profile=profile)
             validate_upgrade_contract(layout, manifest, profile=profile, backup_mode=backup_mode)
+            if profile == "onprem" and host_release_line(layout) == "ng":
+                confirm_upgrade_plan(layout, manifest, args, backup_mode=backup_mode)
             if profile != "saas":
                 with tempfile.TemporaryDirectory(prefix="trust-", dir=layout.tmp_dir) as trust_work:
                     rotation = trust_set.apply_manifest_rotation(layout.state_dir, manifest, Path(trust_work))
@@ -8015,6 +8066,10 @@ def upgrade_release(args) -> dict:
             result["generatedRuntimeEnvKeys"] = generated_runtime_env_keys
             result["configurationReloadedServices"] = ["egress-proxy"] if ironproxy_config_reload_required else []
             return result
+        except UpgradeDryRun as exc:
+            write_helper_status(layout, status="ok", message=str(exc))
+            print(str(exc), file=sys.stderr, flush=True)
+            return {"status": "dry-run", "message": str(exc)}
         except (Exception, KeyboardInterrupt) as exc:
             # Recovery can itself replace data. A subsequent Ctrl+C/SIGTERM
             # must not interrupt it halfway through; the guard restores handlers.
@@ -8064,6 +8119,29 @@ def rollback_generation_snapshot(layout: RuntimeLayout) -> Path:
     raise RuntimeError(f"No rollback snapshot belongs to the running release {current or 'unknown'} "
                        "(rollback undoes the last upgrade once; a full backup is restored with `backup offsite restore` "
                        "or by hand).")
+
+
+class UpgradeDryRun(RuntimeError):
+    """`upgrade --dry-run`: every check passed and the plan was printed; nothing changed."""
+
+
+def confirm_upgrade_plan(layout: RuntimeLayout, manifest: dict, args, *, backup_mode: str) -> None:
+    """ng hosts: show what the upgrade will do, then ask (Enter = yes). Without a terminal --yes is needed;
+    --dry-run stops here after every check passed."""
+    current = _current_release_version(layout) or "unknown"
+    target = str(manifest.get("version") or "unknown")
+    backup = {"inline": "a full backup first (the app pauses ~20 s)", "skip": "NO backup (--backup-mode skip)",
+              "require-recent": "a recent external backup (proof checked)"}.get(backup_mode, backup_mode)
+    print(f"Upgrade plan: {current} -> {target}; {backup}; images load and services restart (about 1-2 min of downtime); "
+          f"`packetsafari-ops rollback` returns to {current} from the pre-upgrade snapshot.", file=sys.stderr, flush=True)
+    if bool(getattr(args, "dry_run", False)):
+        raise UpgradeDryRun(f"Dry run: all checks passed for {current} -> {target}; nothing changed.")
+    if bool(getattr(args, "yes", False)):
+        return
+    if not sys.stdin.isatty():
+        raise RuntimeError("Upgrade needs a confirmation; pass --yes when running without a terminal (or --dry-run to only check).")
+    if input("  Upgrade now? [Y/n]: ").strip().lower() not in {"", "y", "yes"}:
+        raise RuntimeError("Upgrade cancelled; nothing changed.")
 
 
 def confirm_rollback_plan(layout: RuntimeLayout, snapshot_dir: Path, args) -> None:
