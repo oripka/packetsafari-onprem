@@ -136,11 +136,14 @@ services:
         prepare /var/lib/packetsafari/codex "sqlite" "."
         # agent-runner (4242) creates its socket here; a new named volume is root-owned.
         prepare /run/packetsafari-harness "" "."
+        # script-sandbox runs as 4242 since 3 Dec 2026; volumes created by the old root sandbox are root-owned.
+        prepare /workspaces "" "."
         # The embedded security content is activated by app-init (`packetsafari-api init`, D23).
     volumes:
       - packetsafari-storage:/storage
       - packetsafari-codexruntime:/var/lib/packetsafari/codex
       - packetsafari-agent-harness-runtime:/run/packetsafari-harness
+      - packetsafari-agentcli-workspaces:/workspaces
       - "{{ host_runtime_root }}:{{ container_runtime_root }}"
     network_mode: none
 
@@ -427,14 +430,19 @@ services:
     container_name: packetsafari-script-sandbox
     command: ["--socket", "/run/packetsafari-cli/runner.sock", "--workspace-root", "/workspaces"]
     init: true
-    user: "0:4141"
+    # Sandbox user (4242), no capabilities: bwrap takes its namespaces from a user namespace (3 Dec 2026; was root
+    # with SYS_ADMIN/CHOWN/SETUID/SETGID and seccomp/apparmor unconfined).
+    user: "4242:4141"
     restart: always
     logging: *packetsafari-journald-logging
     network_mode: none
     read_only: true
     cap_drop: [ALL]
-    cap_add: [SYS_ADMIN, CHOWN, SETUID, SETGID]
-    security_opt: [seccomp=unconfined, apparmor=unconfined]
+    security_opt:
+      - no-new-privileges:true
+      - "seccomp={{ host_runtime_root }}/configuration/security/agent-runner-seccomp.json"
+      - systempaths=unconfined
+      - apparmor={{ agent_runner_apparmor }}
     pids_limit: 192
     mem_limit: 9g
     tmpfs:
