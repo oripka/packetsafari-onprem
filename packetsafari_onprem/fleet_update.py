@@ -132,6 +132,8 @@ def upgrade(layout, args, current, manifest, *, source, backup_mode, backup_proo
         save(metadata, saved)
     result = {}
     def verify():
+        # ng hosts: containers the target no longer renders (split worker after role all, ...) stop before doctor
+        ops.retire_unrendered_containers(layout, reason=f"generation update to {manifest.get('version') or ''}".strip())
         ops.wait_for_health(timeout_seconds=getattr(args, 'health_timeout', 180))
         ops.wait_for_agent_stream_gateway(layout, timeout_seconds=getattr(args, 'health_timeout', 180))
         ops.wait_for_doctor_ok(args, timeout_seconds=getattr(args, 'health_timeout', 180))

@@ -4253,6 +4253,8 @@ def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = Non
     retire_egress_helpers(layout)
     ensure_journald_retention_config()
     subprocess.run(command, check=True)
+    if not services:
+        retire_unrendered_containers(layout, reason="compose up of the whole rendered set")
 
 
 RETIRED_EGRESS_SERVICES = ("egress-dns", "egress-firewall")
@@ -4341,6 +4343,66 @@ def retire_stale_engine_containers(layout: RuntimeLayout) -> list[str]:
     if removed:
         print(f"PacketSafari: removed {', '.join(removed)}; the engine service now runs as {present[0]}.", file=sys.stderr)
     return removed
+
+
+UNRENDERED_RECORD = "unrendered-containers.json"
+
+
+def _project_containers(layout: RuntimeLayout) -> list[dict]:
+    """Containers of this host's Compose project (same project label as a container of a rendered service)."""
+    rendered = _compose_service_names(layout)
+    listing = subprocess.run(["docker", "ps", "-a", "--filter", "name=^packetsafari-", "--format", "{{.Names}}"],
+                             check=False, capture_output=True, text=True)
+    names = [n for n in str(getattr(listing, "stdout", "")).split() if n]
+    if not names:
+        return []
+    fmt = ('{{.Name}}|{{ index .Config.Labels "com.docker.compose.project" }}|{{ index .Config.Labels "com.docker.compose.service" }}'
+           '|{{.State.Running}}|{{.HostConfig.RestartPolicy.Name}}|{{.Config.Image}}')
+    probe = subprocess.run(["docker", "container", "inspect", "--format", fmt, *names], check=False, capture_output=True, text=True)
+    rows = []
+    for line in str(getattr(probe, "stdout", "")).splitlines():
+        parts = line.split("|")
+        if len(parts) != 6 or not parts[1] or not parts[2]:
+            continue
+        rows.append({"name": parts[0].lstrip("/"), "project": parts[1], "service": parts[2], "running": parts[3] == "true",
+                     "restart": parts[4] or "no", "image": parts[5], "rendered": parts[2] in rendered})
+    projects = {row["project"] for row in rows if row["rendered"]}
+    return [row for row in rows if row["project"] in projects] if len(projects) == 1 else []
+
+
+def unrendered_containers(layout: RuntimeLayout) -> list[dict]:
+    """Project containers whose service the rendered Compose file no longer declares."""
+    if layout.kind == "local-data-root" or not layout.compose_file.exists():
+        return []
+    return [row for row in _project_containers(layout) if not row["rendered"]]
+
+
+def retire_unrendered_containers(layout: RuntimeLayout, *, reason: str) -> list[dict]:
+    """ng hosts, after every update, rollback or layout change: a container the new release no longer renders (the
+    split worker after a switch to role all, a frontend after the edge change, redis from older lines) still exists
+    with its restart policy and would come back after a host or Docker restart and act next to the new set.
+    Stop it with restart off and record it. Nothing is removed here: the record keeps it through the rollback
+    window (a rollback renders it again and Compose recreates or starts it)."""
+    if host_release_line(layout) != "ng":
+        return []
+    retired = []
+    for row in unrendered_containers(layout):
+        if not row["running"] and row["restart"] == "no":
+            continue
+        subprocess.run(["docker", "update", "--restart=no", row["name"]], check=False, capture_output=True)
+        if row["running"]:
+            grace = "150" if row["service"].split("-green")[0] in ("worker", "agent-runner") else "30"
+            subprocess.run(["docker", "stop", "--time", grace, row["name"]], check=False, capture_output=True)
+        retired.append({**row, "stoppedAt": datetime.now(timezone.utc).isoformat(), "reason": reason,
+                        "release": _current_release_version(layout)})
+    if retired:
+        record = layout.state_dir / UNRENDERED_RECORD
+        data = _read_json(record, {"containers": []})
+        data.setdefault("containers", []).extend(retired)
+        _write_json(record, data)
+        print("PacketSafari: stopped containers this release no longer runs (restart off, kept through the rollback "
+              f"window): {', '.join(row['name'] for row in retired)}.", file=sys.stderr)
+    return retired
 
 
 def retire_other_service_set_containers(layout: RuntimeLayout) -> list[str]:
@@ -7411,6 +7473,13 @@ def doctor_deployment(args) -> dict:
         add_check("network_isolation", not stale_network and not stale_helpers, staleAppNetwork=stale_network,
                   retiredHelpersRendered=stale_helpers,
                   message="App containers have no route out; only egress-proxy reaches outside networks.")
+        if host_release_line(layout) == "ng":
+            stray = unrendered_containers(layout)
+            running = sorted(row["name"] for row in stray if row["running"])
+            revivable = sorted(row["name"] for row in stray if not row["running"] and row["restart"] != "no")
+            add_check("unrendered_containers", not running, running=running, warning=bool(revivable), revivable=revivable,
+                      message="Only containers of the rendered release run; others are stopped with restart off "
+                              "(`packetsafari-ops` stops them after an update; a running one acts next to the new set).")
         if profile == "onprem":
             ports = published_ports_report()
             add_check("published_ports", bool(ports.get("ok")), **ports)
