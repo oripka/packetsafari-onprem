@@ -6850,6 +6850,17 @@ def doctor_deployment(args) -> dict:
     except Exception as exc:
         add_check("required_env", False, error=str(exc))
 
+    # D37: the Go API's Python fallback proxy forwards unported routes to a Python backend without the Go route
+    # guard. No release has a Python backend, so the variable must be unset on every profile (on-prem, dedicated
+    # and shared SaaS). The value is not reported, only whether it is set.
+    python_fallback = str(runtime_env.get("PACKETSAFARI_GO_PYTHON_BACKEND_URL") or "").strip()
+    add_check(
+        "no_python_fallback",
+        not python_fallback,
+        configured=bool(python_fallback),
+        message="Unset PACKETSAFARI_GO_PYTHON_BACKEND_URL: it routes requests past the API's access checks.",
+    )
+
     public_base_url = str(runtime_env.get("PACKETSAFARI_PUBLIC_BASE_URL") or "").strip().rstrip("/")
     cookie_secure = str(runtime_env.get("PACKETSAFARI_AUTH_COOKIE_SECURE") or "true").strip().lower() not in {"0", "false", "no", "off"}
     if profile == "saas":
