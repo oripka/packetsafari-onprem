@@ -22,6 +22,7 @@ from argparse import Namespace
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+import urllib.request
 
 from .api import ApiError, LocalApiClient, detect_api_base_url
 from .prompts import PromptOption, PromptSession
@@ -311,6 +312,24 @@ def _save_draft(ctx: SetupContext, values: dict) -> None:
     ctx.save()
 
 
+def _check_plain_http_port(url: str) -> None:
+    """Without TLS the frontend serves http on port 3000. Another plain-http port only works behind the operator's own
+    proxy, so accept it only when it answers; otherwise the readiness wait fails two steps later with 'connection
+    refused' (gaia drill 3 Dec 2026)."""
+    parts = urlsplit(url)
+    if parts.scheme != "http" or (parts.port or 80) == 3000:
+        return
+    try:
+        with urllib.request.urlopen(f"{url}/runtime-config.json", timeout=3) as response:
+            if response.status < 500:
+                return
+    except (OSError, ValueError):
+        pass
+    raise SetupError(f"{url} does not answer. Without TLS PacketSafari serves http on port 3000.",
+                     suggestion=f"Use http://{parts.hostname}:3000 now and run `sudo packetsafari-ops tls enable` after setup, "
+                                "or put your own proxy in front first.")
+
+
 def step_deployment(ctx: SetupContext) -> None:
     from . import operations
 
@@ -323,6 +342,7 @@ def step_deployment(ctx: SetupContext) -> None:
     _say("  and turn HTTPS on afterwards with `sudo packetsafari-ops tls enable` (your certificate, or Let's Encrypt through the egress proxy; off by default).")
     url = ask_text(ctx, "public_url", "Public URL", default=str(ctx.values.get("APP_BASE_URL") or "") or "http://" + _default_hostname() + ":3000",
                    required=True, validator=_valid_url).rstrip("/")
+    _check_plain_http_port(url)
     policy = ask_choice(ctx, "connectivity_policy", "How is this server connected?", [
         ("airgapped", "Air-gapped (no internet, ever)", "Internet features are turned off. Updates come from signed bundles."),
         ("restricted", "Restricted (internet only through approved hosts)", "Outbound traffic is allowed to approved hosts only."),
