@@ -298,7 +298,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disposable test-host only: fail at a selected upgrade phase after optional DB/storage mutation. Requires PACKETSAFARI_ENABLE_UPGRADE_SIMULATION=true.",
     )
 
-    rollback = subparsers.add_parser("rollback", help="Restore the latest runtime snapshot.")
+    rollback = subparsers.add_parser("rollback", help="Undo the last upgrade: restore the snapshot it took (shows a plan and asks).")
+    rollback.add_argument("--yes", action="store_true", help="Confirm without a prompt (needed without a terminal).")
     rollback.add_argument(
         "--profile",
         choices=["onprem", "saas"],

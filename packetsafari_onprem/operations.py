@@ -7759,6 +7759,9 @@ def upgrade_release(args) -> dict:
             if had_active_compose:
                 services_to_recreate = _services_with_changed_images(_read_json(layout.release_manifest_path, {}), manifest)
             snapshot_dir = snapshot_runtime(layout)
+            # Round 2: tie the snapshot to the generation it protects, so rollback restores exactly this one.
+            _write_json(snapshot_dir / "snapshot.json", {**_read_json(snapshot_dir / "snapshot.json", {}),
+                                                        "purpose": "upgrade", "targetRelease": str(manifest.get("version") or "")})
 
             phase = "compose"
             sizing_refresh = refresh_managed_sizing_profile(layout)
@@ -7907,6 +7910,42 @@ def upgrade_release(args) -> dict:
             raise RuntimeError(f"Upgrade failed during {phase}: {exc}") from exc
 
 
+def rollback_generation_snapshot(layout: RuntimeLayout) -> Path:
+    """Round 2: the snapshot taken by the upgrade that produced the running release (newest first, not yet rolled
+    back). Snapshots from older tooling carry no target: the newest whose source release differs from the running one
+    and that was not rolled back counts. A manual backup of the running release is never a rollback target."""
+    current = _current_release_version(layout)
+    snapshots = sorted((p for p in layout.backup_dir.iterdir() if p.is_dir() and (p / "snapshot.json").exists()), reverse=True) \
+        if layout.backup_dir.exists() else []
+    for path in snapshots:
+        meta = _read_json(path / "snapshot.json", {})
+        if meta.get("rolledBackAt"):
+            continue
+        target = str(meta.get("targetRelease") or "")
+        if meta.get("purpose") == "upgrade" and target == current:
+            return path
+        if not meta.get("purpose") and str(meta.get("sourceRelease") or "") not in ("", current):
+            return path
+    raise RuntimeError(f"No rollback snapshot belongs to the running release {current or 'unknown'} "
+                       "(rollback undoes the last upgrade once; a full backup is restored with `backup offsite restore` "
+                       "or by hand).")
+
+
+def confirm_rollback_plan(layout: RuntimeLayout, snapshot_dir: Path, args) -> None:
+    meta = _read_json(snapshot_dir / "snapshot.json", {})
+    current = _current_release_version(layout)
+    print(f"Rollback plan: running {current or 'unknown'} -> {meta.get('sourceRelease') or 'unknown'} from snapshot "
+          f"{snapshot_dir.name} (taken {meta.get('createdAt') or 'unknown'}, before that upgrade). Database and capture "
+          "storage return to that moment; uploads and changes made since then are lost. The AppArmor profile stays.",
+          file=sys.stderr, flush=True)
+    if bool(getattr(args, "yes", False)):
+        return
+    if not sys.stdin.isatty():
+        raise RuntimeError("Rollback replaces live data; pass --yes to confirm when running without a terminal.")
+    if input("  Roll back now? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        raise RuntimeError("Rollback cancelled; nothing changed.")
+
+
 def rollback_release(args) -> dict:
     layout = runtime_layout(args.runtime_root, args.container_runtime_root)
     profile = deployment_profile(args)
@@ -7916,7 +7955,11 @@ def rollback_release(args) -> dict:
     if enabled(layout):
         raise RuntimeError("Rolling deployments use a signed compatible rollback release; use deployment-proxy recover for an unfinished update")
     with upgrade_lock(layout):
-        snapshot_dir = latest_snapshot_dir(layout)
+        if profile == "onprem":
+            snapshot_dir = rollback_generation_snapshot(layout)
+            confirm_rollback_plan(layout, snapshot_dir, args)
+        else:
+            snapshot_dir = latest_snapshot_dir(layout)
         if snapshot_dir is not None:
             snapshot = _read_json(snapshot_dir / "snapshot.json", {})
             has_inline_data = bool(snapshot.get("postgresBackup")) and bool(snapshot.get("storageBackup"))
@@ -7928,6 +7971,11 @@ def rollback_release(args) -> dict:
                 else "Rollback restored latest runtime metadata snapshot. Restore data from the external backup if schema migrations were applied."
             )
             write_helper_status(layout, status="ok", message=message)
+            if profile == "onprem":
+                _write_json(snapshot_dir / "snapshot.json", {**_read_json(snapshot_dir / "snapshot.json", {}), "rolledBackAt": utc_now()})
+                if apparmor_profile_loaded("packetsafari-agent-runner"):
+                    print("AppArmor profile packetsafari-agent-runner kept as installed (rollback never downgrades a host security profile).",
+                          file=sys.stderr, flush=True)
             return {
                 "message": message,
                 "snapshot": str(snapshot_dir),
