@@ -27,7 +27,7 @@ STORAGE_STATE_SCHEMA = 1
 # mounts it, mount path inside that service, what it holds).
 VOLUME_DIRECTORIES: dict[str, tuple[str, str, str, str]] = {
     "packetsafari-storage": ("storage", "backend", "/storage", "captures, analysis output, intelligence, deployment state mirror"),
-    "packetsafari-postgres": ("postgres", "postgres", "/var/lib/postgresql/data", "PostgreSQL database"),
+    "packetsafari-postgres": ("postgres", "postgres", "/var/lib/postgresql", "PostgreSQL database (18: cluster in 18/docker)"),
     "packetsafari-redis": ("redis", "redis", "/data", "task queue and cache (rebuilt automatically)"),
     "packetsafari-codexruntime": ("codex", "backend", "/var/lib/packetsafari/codex", "Agent runtime state and provider login"),
     "packetsafari-agentcli-runtime": ("agent-cli/runtime", "worker", "/run/packetsafari-cli", "Agent CLI socket (transient)"),

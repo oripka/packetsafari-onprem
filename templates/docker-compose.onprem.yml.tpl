@@ -728,7 +728,8 @@ services:
       timeout: 5s
       retries: 20
     volumes:
-      - packetsafari-postgres:/var/lib/postgresql/data
+      # PostgreSQL 18 keeps its cluster under /var/lib/postgresql/18/docker and refuses a mount at .../data.
+      - packetsafari-postgres:/var/lib/postgresql
     networks:
       packetsafari:
         ipv4_address: 172.20.0.10
