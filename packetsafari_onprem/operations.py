@@ -754,9 +754,10 @@ def report_backup_storage_preflight(layout: RuntimeLayout, *, backup_mode: str) 
     postgres = _postgres_env(layout)
     try:
         storage = subprocess.run(
-            [*_compose_base_command(layout), "exec", "-T", active_backend_service(layout), "du", "-sb",
-             "--exclude=/storage/onprem", "/storage"],
-            check=True, capture_output=True, text=True, timeout=20,
+            # The Go app image has no du: a one-off container of the shell service that mounts /storage measures it.
+            [*_compose_base_command(layout), "run", "--rm", "-T", "--no-deps", "--pull", "never",
+             storage_shell_service(layout), "du", "-sb", "--exclude=/storage/onprem", "/storage"],
+            check=True, capture_output=True, text=True, timeout=60,
         )
         database = subprocess.run(
             [*_compose_base_command(layout), "exec", "-T", "postgres", "psql",

@@ -281,10 +281,13 @@ def _write_secret(path: Path, value: str) -> None:
 
 
 def _stream_storage(layout, config: dict, tags: list[str]) -> dict:
-    """Pipe a tar of the capture storage from the running backend into restic."""
+    """Pipe a tar of the capture storage into restic, written by the same shell service as the local backup."""
     ops = _ops()
-    tar_command = [*ops._compose_base_command(layout), "exec", "-T", ops.active_backend_service(layout),
-                   "tar", "-C", "/storage", "--exclude=./onprem", "-cpf", "-", "."]
+    # The Go app image has no shell or tar (gate run 9: `exec app tar` gave restic an empty stream), so a one-off
+    # container of the service that has a shell and mounts /storage (backup_storage uses it too) writes the tar.
+    tar_command = [*ops._compose_base_command(layout), "run", "--rm", "-T", "--no-deps", "--pull", "never",
+                   "--name", f"packetsafari-ops-offsite-{os.getpid()}-{secrets.token_hex(4)}",
+                   ops.storage_shell_service(layout), "sh", "-c", "tar -C /storage --exclude=./onprem -cpf - ."]
     restic_command = [*_restic_base(layout, config), "backup", "--stdin", "--stdin-filename", STORAGE_STREAM_NAME,
                       "--host", RESTIC_HOST, "--json", *[part for tag in tags for part in ("--tag", tag)]]
     digest = hashlib.sha256()
