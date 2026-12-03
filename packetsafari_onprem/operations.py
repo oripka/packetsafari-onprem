@@ -2350,17 +2350,31 @@ def _version_key(value: str) -> tuple:
     return tuple(key)
 
 
+def _release_order_key(value: str) -> tuple:
+    """Semver-style order: 10.0.0-beta.151 < 10.0.0 < 10.0.1 (a pre-release sorts before its final release)."""
+    cleaned = str(value or "").strip().removeprefix("v").split("+", 1)[0]
+    core, _, pre = cleaned.partition("-")
+    return (_version_key(core), (0, _version_key(pre)) if pre else (1,))
+
+
 def _current_release_version(layout: RuntimeLayout) -> str:
     state = _read_json(layout.deployment_state_path, {})
     state_version = str(((state.get("deployment") or {}).get("installedVersion") or "")).strip()
     return state_version or _release_version(layout.release_manifest_path)
 
 
-def validate_upgrade_path(layout: RuntimeLayout, manifest: dict) -> None:
+def validate_upgrade_path(layout: RuntimeLayout, manifest: dict, *, profile: str = "") -> None:
     current = _current_release_version(layout)
     target = str(manifest.get("version") or "").strip()
     if not target:
         raise RuntimeError("Target manifest is missing version.")
+    # Release round 1: an upgrade never goes backwards on customer hosts, whatever the source (connected discovery,
+    # --manifest, --bundle). Going back is `rollback` to a kept generation. The SaaS path keeps its old behaviour.
+    if profile != "saas" and current and _release_order_key(target) < _release_order_key(current):
+        raise RuntimeError(
+            f"Release {target} is older than the installed {current}; upgrade refuses to go backwards. "
+            "Use `packetsafari-ops rollback` to return to the previous generation."
+        )
     if current and current == target:
         pending = _read_json(layout.state_dir / 'rolling/transaction.json', {})
         if pending.get('mode') in ('fleet', 'maintenance') and pending.get('phase') in ('committing', 'committed'):
@@ -7470,7 +7484,7 @@ def upgrade_release(args) -> dict:
             validate_manifest_profile(manifest, expected_profile=profile)
             maybe_self_update_tooling(args, layout, manifest)
             validate_tooling_requirement(manifest)
-            validate_upgrade_path(layout, manifest)
+            validate_upgrade_path(layout, manifest, profile=profile)
             if profile == "onprem":
                 verify_license_allows_release(layout, manifest)
             else:
