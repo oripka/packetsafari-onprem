@@ -500,6 +500,11 @@ def maybe_self_update_tooling(args, layout: RuntimeLayout, manifest: dict, *, bu
         default_name="packetsafari-onprem.tar.gz",
     )
     tooling = _manifest_tooling_requirements(manifest)
+    inside_verified_bundle = bundle_dir is not None and Path(str(source)).expanduser().resolve().is_relative_to(bundle_dir.resolve())
+    if not str(tooling.get("sha256") or "").strip() and not inside_verified_bundle:
+        # Release round 1: nothing unsigned is executed. A downloaded tooling archive needs its sha256 in the signed manifest.
+        raise RuntimeError("The signed release manifest carries no sha256 for the packetsafari-ops archive; refusing to run a "
+                           "downloaded tooling archive without it.")
     _verify_sha256(archive, str(tooling.get("sha256") or ""), "packetsafari-ops archive")
     write_helper_status(layout, status="upgrading", message=f"Updating packetsafari-ops {version()} -> {status.get('targetVersion')}.")
     _install_tooling_archive(layout, archive, str(status.get("targetVersion") or ""))
@@ -2440,6 +2445,62 @@ def validate_upgrade_contract(layout: RuntimeLayout, manifest: dict, *, profile:
     print(f"Upgrade contract: {current or 'unknown'} -> {manifest.get('version')}, migrations {migrations}, {rollback}.",
           file=sys.stderr, flush=True)
     return {"minFrom": min_from, "migrations": migrations, "rollback": rollback}
+
+
+VERSION_FLOOR_FILE = "version-floor.json"
+
+
+def version_floor(layout: RuntimeLayout) -> str:
+    return str(_read_json(layout.state_dir / VERSION_FLOOR_FILE, {}).get("highestVersion") or "")
+
+
+def record_version_floor(layout: RuntimeLayout, version_value: str) -> None:
+    """Monotonic record of the highest release this ng host has run; rollback never lowers it."""
+    if host_release_line(layout) != "ng" or not version_value:
+        return
+    current = version_floor(layout)
+    if current and _release_order_key(version_value) <= _release_order_key(current):
+        return
+    _write_json(layout.state_dir / VERSION_FLOOR_FILE, {"schemaVersion": 1, "highestVersion": version_value, "recordedAt": utc_now()})
+
+
+def _database_schema_versions(layout: RuntimeLayout) -> list[str] | None:
+    """Applied schema versions of the running database (Go runtime table + Alembic head), or None if not reachable."""
+    query = ("select version from go_runtime.schema_migrations union all select version_num from alembic_version")
+    try:
+        result = subprocess.run(["docker", "exec", "packetsafari-postgres", "psql", "-U", "packetsafari", "-d", "packetsafari",
+                                 "-Atc", query], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def guard_release_target(layout: RuntimeLayout, manifest: dict, *, profile: str) -> None:
+    """Downgrade policy (ng line), run on every path BEFORE images are loaded or tooling is replaced:
+    format, line, never below the running release, never below the highest release this host has run, and never a
+    bundle that does not know every schema version the database already has."""
+    if profile == "saas":
+        return
+    validate_manifest_format(manifest)
+    target = str(manifest.get("version") or "").strip()
+    current = _current_release_version(layout) if layout.deployment_state_path.exists() or layout.release_manifest_path.exists() else ""
+    if current:
+        validate_release_line(layout, manifest, profile=profile)
+        if target and _release_order_key(target) < _release_order_key(current):
+            raise RuntimeError(f"Release {target} is older than the installed {current}; refused. Going back is `packetsafari-ops rollback`.")
+    floor = version_floor(layout)
+    if floor and target and _release_order_key(target) < _release_order_key(floor):
+        raise RuntimeError(f"Release {target} is older than {floor}, the highest release this host has run; refused.")
+    known = manifest.get("databaseSchema", {}).get("versions") if isinstance(manifest.get("databaseSchema"), dict) else None
+    if known and current:
+        applied = _database_schema_versions(layout)
+        if applied:
+            unknown = [v for v in applied if v not in set(known)]
+            if unknown:
+                raise RuntimeError(f"The database already has schema version(s) {', '.join(unknown)} that release {target} does not "
+                                   "know (it is older than the data); refused.")
 
 
 def validate_upgrade_path(layout: RuntimeLayout, manifest: dict, *, profile: str = "") -> None:
@@ -5289,6 +5350,7 @@ def install_release(args) -> dict:
         validate_manifest_format(install_manifest)
         write_release_line_marker(layout, install_manifest)
         if manifest_release_line(install_manifest) == "ng":
+            record_version_floor(layout, str(install_manifest.get("version") or ""))
             trust_set.ensure_seeded(layout.state_dir, layout.tmp_dir / "verified-release-key.pem", source="first install")
         storage = prepare_install_storage(layout, args)
         logging_values = resolve_logging_values(args)
@@ -6551,6 +6613,7 @@ def prepare_offline_bundle(
 
         manifest = _read_json(bundle_dir / "release-manifest.json", {})
         validate_manifest_profile(manifest, expected_profile=deployment_profile(args))
+        guard_release_target(layout, manifest, profile=deployment_profile(args))
         maybe_self_update_tooling(args, layout, manifest, bundle_dir=bundle_dir)
         images = _manifest_images(manifest)
         version_value = str(manifest.get("version") or "release")
@@ -6651,6 +6714,7 @@ def prepare_connected_manifest(layout: RuntimeLayout, manifest_arg: str, args=No
     manifest_path = materialize_verified_release_manifest(layout, manifest_arg, args)
     manifest = _read_json(manifest_path, {})
     validate_manifest_profile(manifest, expected_profile=deployment_profile(args))
+    guard_release_target(layout, manifest, profile=deployment_profile(args))
     target.parent.mkdir(parents=True, exist_ok=True)
     if manifest_path.resolve() != target.resolve():
         shutil.copy2(manifest_path, target)
@@ -7588,6 +7652,8 @@ def _promote_release(layout: RuntimeLayout, manifest: dict, snapshot_dir: Path, 
     state = _read_json(layout.deployment_state_path, {})
     deployment = state.setdefault("deployment", {})
     deployment["installedVersion"] = str(manifest.get("version") or "")
+    if profile != "saas":
+        record_version_floor(layout, deployment["installedVersion"])
     deployment["mode"] = "normal" if profile == "onprem" else "saas"
     deployment["profile"] = profile
     deployment["installedAt"] = utc_now()

@@ -222,6 +222,17 @@ def prepare_infra_images(version: str, *, pull: bool) -> dict[str, str]:
     return images
 
 
+def database_schema_versions(app_root: Path) -> list[str]:
+    """Schema versions the Go app knows: the Alembic history it accepts plus its embedded migration files."""
+    sql_dir = app_root / "backend-go" / "internal" / "migrate" / "sql"
+    versions: list[str] = []
+    history = sql_dir / "alembic_history.txt"
+    if history.exists():
+        versions += [line.split()[0] for line in history.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")]
+    versions += [path.stem.split("_", 1)[1] for path in sorted(sql_dir.glob("*.sql")) if "_" in path.stem]  # NNNN_<version>.sql
+    return versions
+
+
 def write_manifest(
     app_root: Path,
     output_dir: Path,
@@ -248,6 +259,8 @@ def write_manifest(
         "manifestFormat": 2,
         "releaseLine": release_line,
         # Upgrade contract of this release (enforced on ng hosts). Override per release with --upgrade-contract-* flags.
+        # Every database schema version this release knows; a host whose database has one it does not know refuses it.
+        "databaseSchema": {"versions": database_schema_versions(app_root)},
         "upgradeContract": upgrade_contract or {"minFrom": "", "requiresBackup": True, "migrations": "forward-only"},
         "platform": platform,
         "configurationCatalog": configuration_catalog(app_root),

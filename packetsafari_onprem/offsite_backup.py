@@ -567,6 +567,12 @@ def restore(args) -> dict:
         )
     with ops.upgrade_lock(layout):
         snapshot_dir = fetch(layout, config, backup, layout.backup_dir)
+        # Downgrade policy: data from a newer release never goes under an older one (its schema would be unknown).
+        source = str(ops._read_json(snapshot_dir / "snapshot.json", {}).get("sourceRelease") or "")
+        installed = ops._current_release_version(layout)
+        if source and installed and ops._release_order_key(source) > ops._release_order_key(installed):
+            raise RuntimeError(f"Backup {backup['id']} was taken on release {source}; this host runs {installed}. "
+                               f"Install {source} or newer first, then restore.")
         ops.write_helper_status(layout, status="restoring", message=f"Restoring off-site backup {backup['id']}.")
         ops.restore_snapshot(layout, snapshot_dir, restore_data=True)
         ops.write_helper_status(layout, status="ok", message=f"Restored off-site backup {backup['id']}.")
