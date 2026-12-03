@@ -580,6 +580,10 @@ def main() -> int:
         bundle_args.extend(["--license", str(token), "--license-public-key", str(license_public_key)])
     if args.split_size_mb:
         bundle_args.extend(["--split-size-mb", str(args.split_size_mb)])
+    # D46: build records travel beside the manifest in the bundle (sbom/), not inside the product images.
+    sbom_dir = app_root / "documentation" / "legal" / "evidence" / "sbom"
+    if sbom_dir.is_dir():
+        bundle_args.extend(["--sbom-dir", str(sbom_dir)])
     run(bundle_args)
 
     write_bootstrap_files(output_dir, release_public_key=release_public_key, release_private_key=release_private_key,
