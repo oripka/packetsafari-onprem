@@ -271,7 +271,7 @@ def ensure_rsa_key(private_key: Path, public_key: Path) -> None:
     run(["openssl", "rsa", "-in", str(private_key), "-pubout", "-out", str(public_key)])
 
 
-def create_dev_license(output_dir: Path, key_dir: Path, version: str, channel: str, *, customer_email: str) -> tuple[Path, Path]:
+def create_dev_license(output_dir: Path, key_dir: Path, version: str, channel: str, *, customer_email: str, allowed_versions: list[str] | None = None) -> tuple[Path, Path]:
     private_key = key_dir / "dev-license-private.pem"
     public_key = output_dir / "license-public.pem"
     ensure_rsa_key(private_key, public_key)
@@ -302,8 +302,7 @@ def create_dev_license(output_dir: Path, key_dir: Path, version: str, channel: s
             "-1",
             "--channel",
             channel,
-            "--allowed-version",
-            version,
+            *[arg for item in (allowed_versions or [version]) for arg in ("--allowed-version", item)],
             "--days",
             "30",
             "--notes",
@@ -414,6 +413,7 @@ def main() -> int:
     parser.add_argument("--skip-infra-pull", action="store_true", help="Do not pull postgres and the proxy image (they must exist locally).")
     parser.add_argument("--no-dev-license", action="store_true", help="Do not generate a development license token.")
     parser.add_argument("--customer-email", default="local-dev@packetsafari.com")
+    parser.add_argument("--dev-license-allowed-version", action="append", default=[], help="Versions the development license allows (repeat; default: this build's version). Upgrade drills list both versions.")
     parser.add_argument("--key-dir", help="Private signing key directory. Defaults outside the distributable output directory.")
     parser.add_argument(
         "--security-content-pack",
@@ -531,7 +531,7 @@ def main() -> int:
     ]
     dev_license = not args.no_dev_license
     if dev_license:
-        token, license_public_key = create_dev_license(output_dir, key_dir, version, args.channel, customer_email=args.customer_email)
+        token, license_public_key = create_dev_license(output_dir, key_dir, version, args.channel, customer_email=args.customer_email, allowed_versions=args.dev_license_allowed_version or None)
         bundle_args.extend(["--license", str(token), "--license-public-key", str(license_public_key)])
     if args.split_size_mb:
         bundle_args.extend(["--split-size-mb", str(args.split_size_mb)])
