@@ -347,6 +347,12 @@ def enable(layout, *, mode: str, hostname: str, cert: str = "", key: str = "", e
            restart=None, say=print) -> dict:
     """Turn TLS on (or install a renewed certificate). ``restart(layout)`` recreates the frontend container."""
     hostname = str(hostname or "").strip().lower()
+    if not hostname:
+        # Replacing the certificate keeps the host name setup already configured, so the quickstart's one-line
+        # `tls enable --mode files --cert … --key …` works (gate run 6 FAIL at tls-enable on drill.ps.test).
+        env = parse_env_file(layout.runtime_env_path)
+        hostname = (str(env.get("PACKETSAFARI_TLS_DOMAIN") or "")
+                    or _host_of(str(env.get("PACKETSAFARI_PUBLIC_BASE_URL") or env.get("APP_BASE_URL") or ""))).strip().lower()
     if not _HOSTNAME.match(hostname):
         raise TlsError("Give the host name users type in the browser with --hostname (for example packetsafari.example.org).")
     if mode not in {"files", "acme", "self-signed"}:
@@ -514,7 +520,7 @@ def add_parser(subparsers) -> None:
                         help="files: your own certificate (internal CA, air-gapped). acme: obtained and renewed automatically "
                              "(Let's Encrypt, or an internal ACME authority). self-signed: made on this host (the setup default; "
                              "browsers warn until you install your own).")
-    parser.add_argument("--hostname", help="The host name users type in the browser.")
+    parser.add_argument("--hostname", help="The host name users type in the browser (default: the one setup configured).")
     parser.add_argument("--cert", help="files: PEM certificate, server certificate first, then the chain.")
     parser.add_argument("--key", help="files: PEM private key without a passphrase.")
     parser.add_argument("--email", help="acme: address the certificate authority warns before an expiry.")
