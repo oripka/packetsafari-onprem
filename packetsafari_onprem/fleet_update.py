@@ -576,7 +576,8 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
     print('Generation update: old jobs and connections drained; retired application containers stopped', file=sys.stderr, flush=True)
     return {'status': 'rolled_back' if journal.get('rollback') else 'ok', 'scope': 'application-generation',
             'services': {service: {'active': name(service, staged['active']),
-                                   'image': staged['fleetBases'][staged['active']]['services'][service]['image'],
+                                   # A retired service may be absent from the new generation (worker -> app role all).
+                                   'image': staged['fleetBases'][staged['active']]['services'].get(service, {}).get('image'),
                                    'retiredContainer': container, 'retiredStatus': 'stopped'}
                          for service, container in journal['oldContainers'].items()},
             'rollingUpdate': journal['receipt'], **({'error': journal['failure']} if journal.get('rollback') else {})}
