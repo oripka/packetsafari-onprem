@@ -2040,6 +2040,56 @@ def active_runtime_service(layout: RuntimeLayout, service: str) -> str:
     return active_service(layout, service)
 
 
+AGENT_RUNNER_APPARMOR_PROFILE = "packetsafari-agent-runner"
+USERNS_RESTRICTION_SYSCTL = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+
+
+def userns_restricted() -> bool:
+    """True when AppArmor forbids unconfined processes to create user namespaces (Ubuntu 24.04 default)."""
+    try:
+        return USERNS_RESTRICTION_SYSCTL.read_text(encoding="utf-8").strip() == "1"
+    except OSError:
+        return False
+
+
+def apparmor_profile_loaded(name: str) -> bool:
+    try:
+        text = Path("/sys/kernel/security/apparmor/profiles").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return any(line.split(" (")[0] == name for line in text.splitlines())
+
+
+def ensure_agent_runner_apparmor(root: Path) -> str:
+    """AppArmor setting for agent-runner: 'unconfined' where user namespaces are not restricted, else the narrow
+    packetsafari-agent-runner profile (installed to /etc/apparmor.d and loaded). No silent fallback: when the
+    restriction is on and the profile cannot be loaded, stop with the fix, because bwrap would fail at run time."""
+    if not userns_restricted():
+        return "unconfined"
+    source = root / "templates" / "security" / f"{AGENT_RUNNER_APPARMOR_PROFILE}.apparmor"
+    target = Path("/etc/apparmor.d") / AGENT_RUNNER_APPARMOR_PROFILE
+    parser = shutil.which("apparmor_parser")
+    if not source.is_file() or not parser:
+        raise RuntimeError(
+            "This host restricts user namespaces (kernel.apparmor_restrict_unprivileged_userns=1) and the agent "
+            "sandbox needs them. Install apparmor (apparmor_parser) and run the command again."
+        )
+    try:
+        if not target.exists() or target.read_bytes() != source.read_bytes():
+            shutil.copyfile(source, target)
+            target.chmod(0o644)
+        subprocess.run([parser, "-r", "-W", str(target)], check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", "") or str(exc)
+        raise RuntimeError(
+            f"Could not load the AppArmor profile {AGENT_RUNNER_APPARMOR_PROFILE} from {target}: {detail.strip()} "
+            "The agent sandbox needs it on this host (user namespaces are restricted). Fix the profile load and run again."
+        ) from exc
+    if not apparmor_profile_loaded(AGENT_RUNNER_APPARMOR_PROFILE):
+        raise RuntimeError(f"AppArmor profile {AGENT_RUNNER_APPARMOR_PROFILE} is not loaded after apparmor_parser -r.")
+    return AGENT_RUNNER_APPARMOR_PROFILE
+
+
 def render_compose(layout: RuntimeLayout, manifest_path: Path, *, source_root: Path | None = None, profile: str = "onprem", maintenance: bool = False) -> dict[str, bool]:
     from .rolling_update import enabled
     journal = _read_json(layout.state_dir / 'rolling/transaction.json', {})
@@ -2081,10 +2131,14 @@ def render_compose(layout: RuntimeLayout, manifest_path: Path, *, source_root: P
     for purpose in ("intelligence", "ai", "identity"):
         _sync_intelligence_egress_config(layout, purpose=purpose)
     _sync_acme_egress_config(layout)
+    # On-prem only; the SaaS render keeps its earlier output (Stockholm is not changed by this line of work).
+    agent_runner_apparmor = ensure_agent_runner_apparmor(root) if profile == "onprem" else "unconfined"
     _run_script(
         root,
         "render_compose.py",
         [
+            "--agent-runner-apparmor",
+            agent_runner_apparmor,
             "--manifest",
             str(manifest_path),
             "--template",

@@ -1,0 +1,13 @@
+# AppArmor profile for the agent-runner container (PacketSafari on-prem).
+#
+# Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1: an unconfined process may not create a user
+# namespace, so bwrap inside agent-runner fails with "setting up uid map: Permission denied". This profile is the
+# narrow exception: the container stays as unconfined as with apparmor=unconfined (its real limits are the seccomp
+# profile, no capabilities, no-new-privileges and a non-root user) and gains only the right to create user
+# namespaces. packetsafari-ops installs it to /etc/apparmor.d (loaded at boot) and loads it when the restriction is on.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile packetsafari-agent-runner flags=(unconfined) {
+  userns,
+}

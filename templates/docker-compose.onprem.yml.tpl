@@ -590,7 +590,9 @@ services:
       - "seccomp={{ host_runtime_root }}/configuration/security/agent-runner-seccomp.json"
       # /proc/sys is unmasked for the per-run sandboxes, so nothing in this container may be root.
       - systempaths=unconfined
-      - apparmor=unconfined
+      # unconfined, or packetsafari-agent-runner (unconfined + userns) where the host restricts user namespaces
+      # (Ubuntu 24.04); packetsafari-ops loads that profile (templates/security/packetsafari-agent-runner.apparmor).
+      - apparmor={{ agent_runner_apparmor }}
     pids_limit: 256
     tmpfs:
       - /tmp:size=512m,mode=1777

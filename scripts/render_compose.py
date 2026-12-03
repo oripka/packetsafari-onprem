@@ -233,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--container-runtime-root", default="/storage/onprem")
     parser.add_argument("--profile", choices=["onprem", "saas"], default="onprem")
     parser.add_argument("--data-root", default="", help="Bind every data volume to a subdirectory of this host path. Empty keeps plain Docker volumes.")
+    parser.add_argument("--agent-runner-apparmor", default="unconfined", help="AppArmor setting for agent-runner (unconfined, or the packetsafari-agent-runner profile where user namespaces are restricted).")
     args = parser.parse_args(argv)
 
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -278,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         "postgres_image": image_ref(images, "postgres", "postgres:16"),
         "egress_proxy_image": egress_proxy_image(images),
         "vector_image": image_ref(images, "vector", "timberio/vector:0.39.0-alpine"),
+        "agent_runner_apparmor": args.agent_runner_apparmor,
         "runtime_env_path": args.runtime_env_path,
         "ironproxy_env_path": args.ironproxy_env_path,
         "host_runtime_root": args.host_runtime_root,
