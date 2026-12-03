@@ -44,11 +44,12 @@ RELEASE_PUBLIC_KEY_PEM='@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@'
 verify_bootstrap_manifest() {
   local manifest="$1" signature="$2" key="${TMP_DIR}/release-public.pem"
   BOOTSTRAP_UNSIGNED=0
-  if [ "${RELEASE_PUBLIC_KEY_PEM}" = "@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@" ]; then
-    if [ -f "${SCRIPT_DIR}/keys/release-public.pem" ]; then cp "${SCRIPT_DIR}/keys/release-public.pem" "$key"; else key=""; fi
-  else
-    printf '%s\n' "${RELEASE_PUBLIC_KEY_PEM}" > "$key"
-  fi
+  # Test the content, never the placeholder text: the release build substitutes every occurrence of the placeholder,
+  # so comparing against it would always match on a built release and drop the pinned key.
+  case "${RELEASE_PUBLIC_KEY_PEM}" in
+    *"BEGIN PUBLIC KEY"*) printf '%s\n' "${RELEASE_PUBLIC_KEY_PEM}" > "$key" ;;
+    *) if [ -f "${SCRIPT_DIR}/keys/release-public.pem" ]; then cp "${SCRIPT_DIR}/keys/release-public.pem" "$key"; else key=""; fi ;;
+  esac
   if [ -n "$key" ] && [ -s "$signature" ] && openssl dgst -sha256 -verify "$key" -signature "$signature" "$manifest" >/dev/null 2>&1; then
     return 0
   fi
