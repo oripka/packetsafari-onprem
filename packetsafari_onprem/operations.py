@@ -5126,6 +5126,8 @@ def install_release(args) -> dict:
     ensure_runtime_dirs(layout)
     host_requirements = warn_if_host_below_requirements(layout)
     with upgrade_lock(layout):
+        early_data_root_preflight(args)
+        staging_space_preflight(layout, args, purpose="install")
         sync_bundle(layout)
 
         source = "bundle" if getattr(args, "bundle", None) else "manifest"
@@ -5192,6 +5194,55 @@ def requested_data_root(args) -> Path | None:
     if raw.lower() in {"none", "volumes", "docker"}:
         return None
     return Path(raw).expanduser()
+
+
+STAGING_FLOOR_BYTES = 8 * GIB
+DOCKER_ROOT = Path("/var/lib/docker")
+
+
+def staging_space_preflight(layout: RuntimeLayout, args, *, purpose: str) -> dict:
+    """Free-space check that runs BEFORE anything is downloaded or extracted (release round 1).
+
+    Staging (layout.tmp_dir) holds the downloaded bundle and its extracted images; Docker's root then holds the loaded
+    images. A local bundle sizes the need (about three times the compressed file in each place); a URL bundle or a
+    connected manifest uses a fixed floor. Paths on one mount are summed. --ignore-storage-preflight skips the refusal."""
+    bundle = str(getattr(args, "bundle", "") or "").strip()
+    local_bundle = Path(bundle).expanduser() if bundle and not _is_url(bundle) else None
+    if local_bundle is not None and local_bundle.is_file():
+        size = local_bundle.stat().st_size
+        staging_need, docker_need = max(3 * size, STAGING_FLOOR_BYTES // 2), max(3 * size, STAGING_FLOOR_BYTES // 2)
+    else:
+        staging_need = docker_need = STAGING_FLOOR_BYTES
+    needs: dict[int, dict] = {}
+    for label, path, need in (("staging", layout.tmp_dir, staging_need), ("docker", DOCKER_ROOT, docker_need)):
+        probe = path
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        entry = needs.setdefault(probe.stat().st_dev, {"paths": [], "need": 0, "free": shutil.disk_usage(probe).free})
+        entry["paths"].append(f"{label} {path}")
+        entry["need"] += need
+    errors = [
+        f"{' + '.join(e['paths'])}: {e['free'] / GIB:.1f} GiB free, {purpose} needs about {e['need'] / GIB:.1f} GiB."
+        for e in needs.values() if e["free"] < e["need"]
+    ]
+    report = {"ok": not errors, "errors": errors, "mounts": list(needs.values())}
+    if errors and not bool(getattr(args, "ignore_storage_preflight", False)):
+        raise RuntimeError(
+            "Disk check failed before download: " + " ".join(errors)
+            + " Free space or pass --ignore-storage-preflight to continue anyway."
+        )
+    return report
+
+
+def early_data_root_preflight(args) -> None:
+    """Refuse a too-small or unusable data root before any download (warnings are printed later by the install)."""
+    data_root = requested_data_root(args)
+    if data_root is None or bool(getattr(args, "ignore_storage_preflight", False)):
+        return
+    preflight = storage_contract.preflight_data_root(data_root)
+    if not preflight["ok"]:
+        raise RuntimeError("Data root check failed before download: " + " ".join(preflight["errors"])
+                           + " Pass --ignore-storage-preflight to continue anyway.")
 
 
 def prepare_install_storage(layout: RuntimeLayout, args) -> dict:
@@ -7391,6 +7442,7 @@ def upgrade_release(args) -> dict:
     with upgrade_lock(layout), upgrade_cancellation_guard():
         ensure_runtime_dirs(layout)
         report_backup_storage_preflight(layout, backup_mode=backup_mode)
+        staging_space_preflight(layout, args, purpose="upgrade")
         sync_bundle(layout)
         source = "bundle" if getattr(args, "bundle", None) else "manifest"
         snapshot_dir: Path | None = None
