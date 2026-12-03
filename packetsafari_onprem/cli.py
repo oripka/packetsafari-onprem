@@ -546,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("choose a command when using --quiet")
     args.runtime_root = detect_runtime_root(getattr(args, "runtime_root", None))
     if hasattr(args, "api_base_url"):
+        args.api_base_url_explicit = getattr(args, "api_base_url", None)
         args.api_base_url = detect_api_base_url(getattr(args, "api_base_url", None))
 
     if args.command is None:

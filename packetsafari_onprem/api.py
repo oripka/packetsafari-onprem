@@ -82,16 +82,19 @@ def _probe_url(base_url: str) -> bool:
         return False
 
 
-def detect_api_base_url(preferred: str | None = None) -> str:
+def detect_api_base_url(preferred: str | None = None, *, allow_netns: bool = False) -> str:
+    """HTTP base URL of the local API. allow_netns (setup's API client only): with no explicit URL, prefer the app's
+    network namespace, the only way the Go app treats the host as local; HTTP checks (doctor) never get it."""
     candidates: list[str] = []
     if preferred:
         candidates.append(preferred)
     env_candidate = str(os.getenv("PACKETSAFARI_API_BASE_URL") or "").strip()
     if env_candidate:
         candidates.append(env_candidate)
-    netns = _netns_base_url()
-    if netns:
-        candidates.append(netns)
+    if allow_netns and not candidates:
+        netns = _netns_base_url()
+        if netns and _probe_url(netns):
+            return netns
     candidates.extend(DEFAULT_BASE_URLS)
 
     seen: set[str] = set()

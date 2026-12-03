@@ -273,7 +273,8 @@ def step_host(ctx: SetupContext) -> None:
 
 def _connect(ctx: SetupContext) -> LocalApiClient:
     if ctx.client is None:
-        base = detect_api_base_url(getattr(ctx.args, "api_base_url", None))
+        explicit = getattr(ctx.args, "api_base_url_explicit", getattr(ctx.args, "api_base_url", None))
+        base = detect_api_base_url(explicit, allow_netns=True)
         ctx.client = LocalApiClient(base)
     return ctx.client
 
