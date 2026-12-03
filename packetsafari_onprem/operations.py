@@ -6176,6 +6176,34 @@ def restore_postgres(layout: RuntimeLayout, snapshot_dir: Path) -> None:
         stdin_path=dump_path,
         env=env,
     )
+    _align_postgres_role_password(layout, postgres)
+
+
+def _align_postgres_role_password(layout: RuntimeLayout, postgres: dict[str, str]) -> None:
+    """Make the database role password equal to POSTGRES_PASSWORD in the (just restored) runtime.env.
+
+    A restore copies the backed-up runtime.env over the host's, but the role password lives in the PostgreSQL data
+    directory, which a dump restore does not touch. On the same host both are equal (no-op); on a fresh host the data
+    directory still has the new install's password and app-init failed with "password authentication failed"
+    (gaia gate run 13, 4 Dec 2026, fresh-host restore). Runs over the container's local socket; the SQL goes through
+    stdin so the password is not on a command line.
+    """
+    password = postgres["POSTGRES_PASSWORD"].replace("'", "''")
+    role = postgres["POSTGRES_USER"].replace('"', '""')
+    layout.tmp_dir.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="role-password-", suffix=".sql", dir=layout.tmp_dir)
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"ALTER ROLE \"{role}\" WITH PASSWORD '{password}';\n")
+        docker_compose_exec(
+            layout,
+            "postgres",
+            ["psql", "-q", "-v", "ON_ERROR_STOP=1", "-U", postgres["POSTGRES_USER"], "-d", postgres["POSTGRES_DB"]],
+            stdin_path=path,
+        )
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def storage_shell_service(layout: RuntimeLayout) -> str:
