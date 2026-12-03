@@ -220,6 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--non-interactive", action="store_true", help="Never prompt; fail when an answer is missing.")
     setup.add_argument("--export-answers", help="Write the non-secret answers of a finished setup to this file and exit.")
     setup.add_argument("--restart", action="store_true", help="Forget recorded progress and start from the first step.")
+    setup.add_argument("--ignore-host-requirements", action="store_true", help="Lab or proof-of-concept host: continue below the CPU/RAM floor and the data-root free-space floor (recorded in the setup report; not for production).")
 
     status_parser = subparsers.add_parser("status", help="Show installer/runtime status.")
     status_parser.add_argument("--json", action="store_true")

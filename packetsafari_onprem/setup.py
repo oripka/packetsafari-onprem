@@ -243,9 +243,15 @@ def step_host(ctx: SetupContext) -> None:
     report = operations.host_requirements_report(ctx.layout)
     host = report.get("host") or {}
     _say(f"  CPU {host.get('vcpus', '?')} vCPU · RAM {operations._gib_label(int(host.get('memoryBytes') or 0))} · {report.get('message')}")
+    waive = bool(getattr(ctx.args, "ignore_host_requirements", False))
+    waived: list[str] = []
     if not report.get("ok"):
-        raise SetupError(report.get("message") or "Host is below the supported floor.",
-                         suggestion="Give the VM at least 4 vCPU and 16 GiB RAM, then run setup again.")
+        if not waive:
+            raise SetupError(report.get("message") or "Host is below the supported floor.",
+                             suggestion="Give the VM at least 4 vCPU and 16 GiB RAM, then run setup again "
+                                        "(lab or proof of concept only: --ignore-host-requirements).")
+        waived.append(str(report.get("message") or "host below the CPU/RAM floor"))
+        _warn("Below the supported floor; continuing because of --ignore-host-requirements (not for production).")
     data_root = ctx.layout.data_root
     if data_root is not None:
         pre = storage_contract.preflight_data_root(data_root)
@@ -253,10 +259,15 @@ def step_host(ctx: SetupContext) -> None:
         for warning in pre["warnings"]:
             _warn(warning)
         if not pre["ok"]:
-            raise SetupError(" ".join(pre["errors"]), suggestion=f"Mount a larger disk at {data_root}, then run setup again.")
+            if not waive:
+                raise SetupError(" ".join(pre["errors"]), suggestion=f"Mount a larger disk at {data_root}, then run setup again "
+                                                                    "(lab or proof of concept only: --ignore-host-requirements).")
+            waived.append(" ".join(pre["errors"]))
+            _warn("Data root below the free-space floor; continuing because of --ignore-host-requirements.")
     else:
         _say(f"  Data: Docker volumes (run `packetsafari-ops storage show` for details)")
-    ctx.report["host"] = {"vcpus": host.get("vcpus"), "memoryBytes": host.get("memoryBytes"), "dataRoot": str(data_root or "")}
+    ctx.report["host"] = {"vcpus": host.get("vcpus"), "memoryBytes": host.get("memoryBytes"), "dataRoot": str(data_root or ""),
+                          "requirementsWaived": waived}
     _ok("Host is suitable.")
 
 
