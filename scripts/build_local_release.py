@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import atexit
 import hashlib
 import json
 import os
@@ -18,19 +17,27 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_ROOT = Path.home() / "packetsafari-data"
-APP_SERVICES = {
-    "frontend": "frontend-production",
-    "backend": "backend-production",
-}
-# Service -> (Dockerfile, target or None). agent-runner serves the agent-runner and script-sandbox containers.
+# Go set (2 Dec 2026), the same images as the main repo's scripts/release_packetsafari.mjs SERVICES.
+# Service -> (Dockerfile, target or None). The manifest keys app, worker and agent-runner mark a Go release
+# (packetsafari_onprem.compose_defaults.release_runs_go); app-init runs the app image, script-sandbox the
+# agent-runner image. No Python image, no Redis and no Wireshark source build any more.
 APP_DOCKERFILE_SERVICES = {
+    "frontend": ("Dockerfile", "frontend-production"),
+    "app": ("backend-go/Dockerfile", "api-production"),
+    "worker": ("backend-go/Dockerfile", "worker-production"),
+    "packet-engine": ("Dockerfile", "packet-engine-production"),
     "agent-runner": ("backend-go/Dockerfile", "agent-runner"),
     "egress-proxy": ("configuration/iron-proxy/Dockerfile", None),
 }
 IMAGE_REPOSITORY_PREFIX = "packetsafari"
+# Pulled and retagged as packetsafari/<service>:<version> (postgres pinned as in docker-compose-production.yml).
 INFRA_IMAGES = {
-    "redis": "redis:8.2.9-bookworm@sha256:7d1e4ce8b9395088377ab382d1f6cfdbd13b3690795198a0399ab8d683064d6d",
-    "postgres": "postgres:16",
+    "postgres": "postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5",
+}
+# Pulled and kept under their digest reference: the rolling update requires the deployment proxy image as
+# name@sha256 (rolling_update.py). Same source as MIRRORED_IMAGES in release_packetsafari.mjs.
+DIGEST_IMAGES = {
+    "proxy": "nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236",
 }
 
 
@@ -167,47 +174,15 @@ def git_value(app_root: Path, args: list[str]) -> str:
         return ""
 
 
-def build_app_images(app_root: Path, version: str, *, platform: str, wireshark_cache_bust: str) -> dict[str, str]:
+def build_app_images(app_root: Path, version: str, *, platform: str) -> dict[str, str]:
     images: dict[str, str] = {}
     docker_env = {**os.environ, "DOCKER_BUILDKIT": os.environ.get("DOCKER_BUILDKIT", "1")}
-    prepare_args = [sys.executable, str(app_root / "scripts" / "prepare_wireshark_source.py")]
-    if os.getenv("WIRESHARK_SHA"):
-        prepare_args.extend(["--sha", str(os.environ["WIRESHARK_SHA"])])
-    wireshark_sha = capture(prepare_args, cwd=app_root)
-    if os.getenv("KEEP_WIRESHARK_SOURCE_ARCHIVE") != "1":
-        atexit.register(
-            subprocess.run,
-            [sys.executable, str(app_root / "scripts" / "prepare_wireshark_source.py"), "--clean"],
-            cwd=app_root,
-            check=False,
-        )
-    for service, target in APP_SERVICES.items():
-        image = f"{IMAGE_REPOSITORY_PREFIX}/{service}:{version}"
-        print(f"Building {service} image: {image}")
-        run(
-            [
-                "docker",
-                "build",
-                "--platform",
-                platform,
-                "--target",
-                target,
-                "--build-arg",
-                "WIRESHARK_BUILD_REV=1",
-                "--build-arg",
-                f"WIRESHARK_CACHE_BUST={wireshark_cache_bust}",
-                "--build-arg",
-                f"WIRESHARK_SHA={wireshark_sha}",
-                "-t",
-                image,
-                ".",
-            ],
-            cwd=app_root,
-            env=docker_env,
-        )
-        images[service] = image
     for service, (dockerfile, target) in APP_DOCKERFILE_SERVICES.items():
         image = f"{IMAGE_REPOSITORY_PREFIX}/{service}:{version}"
+        extra: list[str] = []
+        # Engine release build on a host with little memory per CPU: PACKET_ENGINE_BUILD_JOBS=2 (Dockerfile ARG).
+        if service == "packet-engine" and os.getenv("PACKET_ENGINE_BUILD_JOBS"):
+            extra = ["--build-arg", f"PACKET_ENGINE_BUILD_JOBS={os.environ['PACKET_ENGINE_BUILD_JOBS']}"]
         print(f"Building {service} image: {image}")
         run(
             [
@@ -218,6 +193,7 @@ def build_app_images(app_root: Path, version: str, *, platform: str, wireshark_c
                 "-f",
                 dockerfile,
                 *(["--target", target] if target else []),
+                *extra,
                 "-t",
                 image,
                 ".",
@@ -226,7 +202,6 @@ def build_app_images(app_root: Path, version: str, *, platform: str, wireshark_c
             env=docker_env,
         )
         images[service] = image
-    images["worker"] = images["backend"]
     return images
 
 
@@ -239,6 +214,11 @@ def prepare_infra_images(version: str, *, pull: bool) -> dict[str, str]:
             run(["docker", "image", "pull", source])
         run(["docker", "image", "tag", source, target])
         images[service] = target
+    for service, source in DIGEST_IMAGES.items():
+        if pull:
+            print(f"Pulling {source}")
+            run(["docker", "image", "pull", source])
+        images[service] = source
     return images
 
 
@@ -425,13 +405,13 @@ def main() -> int:
     parser.add_argument("--channel", default="local")
     parser.add_argument("--output-dir")
     parser.add_argument("--platform", default=default_docker_platform(), help="Image platform to build, defaults to native host architecture or DOCKER_PLATFORM.")
-    parser.add_argument("--wireshark-cache-bust", default="local-release")
+    parser.add_argument("--wireshark-cache-bust", default="local-release", help="Ignored: no image builds Wireshark any more (kept for old command lines).")
     parser.add_argument(
         "--skip-build",
         action="store_true",
         help="Unsupported for signed-content releases because image provenance cannot be proven.",
     )
-    parser.add_argument("--skip-infra-pull", action="store_true", help="Do not pull postgres/redis before tagging local copies.")
+    parser.add_argument("--skip-infra-pull", action="store_true", help="Do not pull postgres and the proxy image (they must exist locally).")
     parser.add_argument("--no-dev-license", action="store_true", help="Do not generate a development license token.")
     parser.add_argument("--customer-email", default="local-dev@packetsafari.com")
     parser.add_argument("--key-dir", help="Private signing key directory. Defaults outside the distributable output directory.")
@@ -506,11 +486,10 @@ def main() -> int:
     if args.skip_build:
         images = {
             service: f"{IMAGE_REPOSITORY_PREFIX}/{service}:{version}"
-            for service in (*APP_SERVICES, "agent-runner")
+            for service in APP_DOCKERFILE_SERVICES
         }
-        images["worker"] = images["backend"]
     else:
-        images = build_app_images(app_root, version, platform=args.platform, wireshark_cache_bust=args.wireshark_cache_bust)
+        images = build_app_images(app_root, version, platform=args.platform)
     images.update(prepare_infra_images(version, pull=not args.skip_infra_pull))
 
     manifest = write_manifest(
