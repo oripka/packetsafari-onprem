@@ -7509,8 +7509,17 @@ def doctor_deployment(args) -> dict:
             message="Static frontend is validated after S3/CloudFront publishing.",
         )
     else:
-        frontend_base = _frontend_probe_base(local_api_base, public_base_url)
-        runtime_config = _http_probe(f"{frontend_base}/runtime-config.json")
+        # The frontend container's own listener first (plain HTTP on 127.0.0.1:3000, published on every on-prem
+        # profile): the host often cannot resolve its own public name (internal DNS, name not set up yet) and a
+        # self-signed certificate fails verification; TLS validity is the `tls` check's job.
+        runtime_config = _http_probe("http://127.0.0.1:3000/runtime-config.json")
+        runtime_config["probed"] = "http://127.0.0.1:3000"
+        if not runtime_config.get("ok"):
+            frontend_base = _frontend_probe_base(local_api_base, public_base_url)
+            public_probe = _http_probe(f"{frontend_base}/runtime-config.json")
+            public_probe["probed"] = frontend_base
+            public_probe["localError"] = runtime_config.get("error") or runtime_config.get("status")
+            runtime_config = public_probe
         add_check("frontend_runtime_config", bool(runtime_config.get("ok")), **runtime_config)
 
     compose = _compose_service_status(layout)
