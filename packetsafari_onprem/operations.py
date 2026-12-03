@@ -34,6 +34,7 @@ from pathlib import Path
 from . import __version__
 from .envfile import parse_env_file, quote_env_value, write_env_file
 from . import storage as storage_contract
+from . import trust as trust_set
 
 DEFAULT_RUNTIME_ROOT = "/opt/packetsafari"
 DEFAULT_CONTAINER_RUNTIME_ROOT = "/storage/onprem"
@@ -3326,6 +3327,41 @@ def _release_public_key_candidates(layout: RuntimeLayout, explicit: str | None =
     return candidates
 
 
+def verify_release_signature(layout: RuntimeLayout, payload: Path, signature: Path, explicit: str | None = None) -> Path:
+    """Check a release signature. With a trust set (ng host) only its active keys count and an explicit key must be
+    in it; without one (legacy, SaaS) the old single-key lookup applies. Returns the key that verified. Raises
+    CalledProcessError when no key verifies (callers keep their own messages)."""
+    explicit_path = Path(explicit).expanduser() if explicit else None
+    keys = trust_set.keys_for_verification(layout.state_dir, explicit_path)
+    if keys is None:
+        key = _resolve_release_public_key(layout, explicit)
+        if key is None:
+            candidates = ", ".join(str(path) for path in _release_public_key_candidates(layout, explicit))
+            raise RuntimeError(f"No PacketSafari release public key found. Checked: {candidates}")
+        verify_detached_signature(key, payload, signature)
+        _remember_verified_key(layout, key)
+        return key
+    last: Exception | None = None
+    for key in keys:
+        try:
+            verify_detached_signature(key, payload, signature)
+            return key
+        except subprocess.CalledProcessError as exc:
+            last = exc
+    assert last is not None
+    raise last
+
+
+def _remember_verified_key(layout: RuntimeLayout, key: Path) -> None:
+    """Keep the key that verified a bundle before any trust set exists, so an ng install can seed the set with it."""
+    try:
+        target = layout.tmp_dir / "verified-release-key.pem"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(key, target)
+    except OSError:
+        pass
+
+
 def _resolve_release_public_key(layout: RuntimeLayout, explicit: str | None = None) -> Path | None:
     for candidate in _release_public_key_candidates(layout, explicit):
         if candidate.exists():
@@ -3392,13 +3428,8 @@ def materialize_verified_release_manifest(
         default_name="release-manifest.json.sig",
         max_bytes=64 * 1024,
     )
-    public_key = _resolve_release_public_key(layout)
-    if public_key is None:
-        raise RuntimeError(
-            "PacketSafari release public key is unavailable; refusing to trust the connected release manifest."
-        )
     try:
-        verify_detached_signature(public_key, manifest_path, signature_path)
+        verify_release_signature(layout, manifest_path, signature_path)
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         raise RuntimeError("PacketSafari release manifest signature verification failed.") from exc
 
@@ -5198,6 +5229,7 @@ def install_release(args) -> dict:
     ensure_runtime_dirs(layout)
     host_requirements = warn_if_host_below_requirements(layout)
     with upgrade_lock(layout):
+        (layout.tmp_dir / "verified-release-key.pem").unlink(missing_ok=True)
         early_data_root_preflight(args)
         staging_space_preflight(layout, args, purpose="install")
         sync_bundle(layout)
@@ -5226,6 +5258,8 @@ def install_release(args) -> dict:
         install_manifest = _read_json(layout.release_manifest_path, {})
         validate_manifest_format(install_manifest)
         write_release_line_marker(layout, install_manifest)
+        if manifest_release_line(install_manifest) == "ng":
+            trust_set.ensure_seeded(layout.state_dir, layout.tmp_dir / "verified-release-key.pem", source="first install")
         storage = prepare_install_storage(layout, args)
         logging_values = resolve_logging_values(args)
         write_runtime_env(
@@ -6333,12 +6367,8 @@ def verify_bundle_archive_signature(layout: RuntimeLayout, archive: Path, bundle
         print(f"WARNING: no outer signature {archive.name}.sig; the archive is extracted before its signature is checked.",
               file=sys.stderr, flush=True)
         return False
-    key = _resolve_release_public_key(layout, public_key)
-    if key is None:
-        candidates = ", ".join(str(path) for path in _release_public_key_candidates(layout, public_key))
-        raise RuntimeError(f"No PacketSafari release public key found for the bundle signature. Checked: {candidates}")
     try:
-        verify_detached_signature(key, archive, signature)
+        verify_release_signature(layout, archive, signature, public_key)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"Bundle signature check failed for {archive.name}; nothing was extracted.") from exc
     return True
@@ -6351,13 +6381,9 @@ def verify_bundle_signature(layout: RuntimeLayout, bundle_dir: Path, *, public_k
         if allow_unsigned:
             return
         raise RuntimeError("Offline bundle is missing checksums.txt.sig. Refusing unsigned bundle.")
-    key = _resolve_release_public_key(layout, public_key)
-    if key is None:
-        if allow_unsigned:
-            return
-        candidates = ", ".join(str(path) for path in _release_public_key_candidates(layout, public_key))
-        raise RuntimeError(f"No PacketSafari release public key found. Checked: {candidates}")
-    verify_detached_signature(key, checksums, signature)
+    if allow_unsigned and trust_set.load(layout.state_dir) is None and _resolve_release_public_key(layout, public_key) is None:
+        return
+    verify_release_signature(layout, checksums, signature, public_key)
 
 
 def _bundle_parts(path: Path) -> list[Path]:
@@ -7214,6 +7240,11 @@ def doctor_deployment(args) -> dict:
                       message="Plain HTTP is served on all addresses (recorded lab choice). Production: `packetsafari-ops tls enable`.")
         elif bind:
             add_check("plain_http_bind", True, bind=bind)
+        if host_release_line(layout) == "ng":
+            trust_report = trust_set.describe(layout.state_dir)
+            active = [k for k in trust_report.get("keys", []) if k.get("active")]
+            add_check("release_trust", bool(active), activeKeys=len(active), revokedKeys=len(trust_report.get("revoked", [])),
+                      **({} if active else {"error": "no active release key in the trust set"}))
 
     try:
         validate_manifest_profile(manifest, expected_profile=profile)
@@ -7631,6 +7662,11 @@ def upgrade_release(args) -> dict:
             validate_manifest_format(manifest)
             validate_release_line(layout, manifest, profile=profile)
             validate_upgrade_path(layout, manifest, profile=profile)
+            if profile != "saas":
+                with tempfile.TemporaryDirectory(prefix="trust-", dir=layout.tmp_dir) as trust_work:
+                    rotation = trust_set.apply_manifest_rotation(layout.state_dir, manifest, Path(trust_work))
+                if rotation["added"] or rotation["revoked"]:
+                    print(f"Release trust set updated: added {rotation['added']}, revoked {rotation['revoked']}.", file=sys.stderr, flush=True)
             if profile == "onprem":
                 verify_license_allows_release(layout, manifest)
             else:

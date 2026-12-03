@@ -419,6 +419,12 @@ def build_parser() -> argparse.ArgumentParser:
     content.add_argument("--allow-downgrade", action="store_true", help="Allow explicit activation of an older sequence.")
     add_download_args(content)
 
+    trust = subparsers.add_parser("trust", help="Release key trust set of an ng host: list, add a successor key, revoke a key.")
+    trust.add_argument("action", choices=["list", "add", "revoke"])
+    trust.add_argument("--key", help="Public key file to add (add).")
+    trust.add_argument("--fingerprint", help="Fingerprint to revoke, as `trust list` prints it (revoke).")
+    trust.add_argument("--reason", default="operator", help="Reason recorded with a revocation.")
+
     iam = subparsers.add_parser("iam", help="Host-side IAM helpers.")
     iam.add_argument("action", choices=["show-initial-admin-command", "set-password"])
     iam.add_argument("--email", default="admin@example.com")
@@ -706,6 +712,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "content":
         print(json.dumps(operate_security_content(args), indent=2))
+        return 0
+    if args.command == "trust":
+        from . import trust as trust_set
+        layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+        if args.action == "add":
+            if not args.key:
+                raise SystemExit("trust add needs --key <public key file>")
+            trust_set.add_key(layout.state_dir, Path(args.key).expanduser(), source="operator")
+        elif args.action == "revoke":
+            if not args.fingerprint:
+                raise SystemExit("trust revoke needs --fingerprint")
+            trust_set.revoke(layout.state_dir, args.fingerprint, reason=args.reason)
+        print(json.dumps(trust_set.describe(layout.state_dir), indent=2))
         return 0
     if args.command == "rollback":
         print(json.dumps(rollback_release(args), indent=2))
