@@ -544,7 +544,10 @@ def run(args) -> int:
             operations.render_compose(target_layout, target_layout.release_manifest_path,
                                       profile=operations._active_deployment_profile(target_layout))
             operations._restart_ironproxy_if_running(target_layout)
-        operations.docker_compose_up(target_layout, services=None if all_services else ["frontend"])
+        # The frontend reads the certificate at start: recreate it even when its compose config did not change
+        # (gaia gate run 7: same mount path, new files, old certificate still served).
+        operations.docker_compose_up(target_layout, services=None if all_services else ["frontend"],
+                                     force_recreate=not all_services)
 
     def show(payload: dict, text: str) -> None:
         print(json.dumps(payload, indent=2) if args.json else text)

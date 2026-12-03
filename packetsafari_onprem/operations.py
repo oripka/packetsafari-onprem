@@ -4218,7 +4218,8 @@ def ensure_ecr_credential_helper_ready(layout: RuntimeLayout) -> None:
         )
 
 
-def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = None, pull_policy: str | None = None) -> None:
+def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = None, pull_policy: str | None = None,
+                      force_recreate: bool = False) -> None:
     if layout.kind == "local-data-root":
         repo_root = app_repo_root()
         if repo_root is None:
@@ -4237,6 +4238,8 @@ def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = Non
         ]
         if pull_policy:
             command.extend(["--pull", pull_policy])
+        if force_recreate:
+            command.extend(["--force-recreate", *(["--no-deps"] if services else [])])
         if services:
             command.extend(services)
         subprocess.run(command, check=True, cwd=repo_root)
@@ -4244,6 +4247,11 @@ def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = Non
     command = [*_compose_base_command(layout), "up", "-d"]
     if pull_policy:
         command.extend(["--pull", pull_policy])
+    if force_recreate:
+        # A changed file behind an unchanged bind mount (a new certificate) does not change the compose config, so
+        # `up -d` alone keeps the running container and its old in-memory state. --no-deps: only the named services, not
+        # the database and app they depend on.
+        command.extend(["--force-recreate", *(["--no-deps"] if services else [])])
     if services:
         command.extend(services)
     if not services or any(service in ("packet-engine", "packet-gateway") for service in services):
