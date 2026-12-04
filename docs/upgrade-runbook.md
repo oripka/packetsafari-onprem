@@ -416,7 +416,8 @@ in onboarding mode.
 
 1. Acquire an exclusive upgrade lock.
 2. Verify the bundle signature and checksums, or copy the connected manifest.
-3. Verify license expiry and release channel/version eligibility.
+3. Verify license expiry and release channel/version eligibility. A refusal names the fix:
+   `packetsafari-ops license install <file>` with a licence that allows the target, then upgrade again.
 4. Check `minUpgradeableFrom`, `upgradeableFrom`, and required env keys.
 5. Stop only running services whose target manifest image changed.
 6. Back up metadata, PostgreSQL, and `/storage`.

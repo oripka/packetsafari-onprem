@@ -64,10 +64,15 @@ The pre-authentication `/license-required` page reports detected and licensed
 hardware. Its public status endpoint exposes only hardware limits, measurements
 and violations, with no customer identity, token, credentials or filesystem paths.
 Health, logout and existing loopback-only onboarding recovery endpoints remain
-available. A local administrator can verify a replacement token with the updated
-`scripts/license_verify.py`, then atomically replace the deployment's configured
-`state/license-token.json`, preserving its permissions and configured signing key.
-Click **Check again** after replacement. Container quota reductions do not make
+available. A local administrator installs a replacement token with
+`sudo packetsafari-ops license install <file>`: it verifies the signature with the
+host's licence key, refuses an expired token, a foreign channel, a token that does
+not allow the installed release, or a non-Air-Gapped token on an air-gapped host,
+shows old and new claims, asks once (`--yes`, `--dry-run`), then replaces
+`state/license-token.json` atomically with the same mode and owner and keeps the
+previous token as `license-token.json.prev`. Never edit or copy the file by hand.
+`packetsafari-ops license status` and the `license` line of `doctor` show the
+installed claims and days left. Click **Check again** after replacement. Container quota reductions do not make
 an oversized host eligible; use a qualifying host/VM or a broader license.
 
 CLI signature verification validates the claims, not the signing machine's host
@@ -80,7 +85,7 @@ outside the Linux VM visible to the application.
 | Claim | Description |
 | --- | --- |
 | `channel` | Release channel allowed by the license. If both the license and release manifest set a channel, they must match. |
-| `allowed_versions` | Optional exact allow-list of release versions. When present, `packetsafari-ops upgrade` refuses any target version not listed here. |
+| `allowed_versions` | Optional exact allow-list of release versions. When present, `packetsafari-ops upgrade` refuses any target version not listed here and names the fix (`license install` a token that allows it). |
 
 ## Create
 

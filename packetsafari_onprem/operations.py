@@ -2335,11 +2335,13 @@ def verify_license_allows_release(layout: RuntimeLayout, manifest: dict) -> None
     license_channel = str(payload.get("channel") or "").strip()
     manifest_channel = str(manifest.get("channel") or "").strip()
     if license_channel and manifest_channel and license_channel != manifest_channel:
-        raise RuntimeError(f"License channel {license_channel!r} does not allow release channel {manifest_channel!r}.")
+        raise RuntimeError(f"License channel {license_channel!r} does not allow release channel {manifest_channel!r}. "
+                           "Install a licence for that channel first: `packetsafari-ops license install <file>`.")
     allowed_versions = [str(item).strip() for item in payload.get("allowed_versions", []) if str(item).strip()]
     target_version = str(manifest.get("version") or "").strip()
     if allowed_versions and target_version not in allowed_versions:
-        raise RuntimeError(f"License does not allow release version {target_version!r}.")
+        raise RuntimeError(f"License does not allow release version {target_version!r}. Install a licence that allows it "
+                           "first: `packetsafari-ops license install <file>` (nothing changed).")
 
 
 def _version_key(value: str) -> tuple:
@@ -7819,6 +7821,10 @@ def doctor_deployment(args) -> dict:
                       message="Plain HTTP is served on all addresses (recorded lab choice). Production: `packetsafari-ops tls enable`.")
         elif bind:
             add_check("plain_http_bind", True, bind=bind)
+        from . import license_install
+
+        license_report = license_install.doctor_check(layout)
+        add_check("license", bool(license_report.get("ok")), **license_report)
         if host_release_line(layout) == "ng":
             trust_report = trust_set.describe(layout.state_dir)
             active = [k for k in trust_report.get("keys", []) if k.get("active")]

@@ -439,6 +439,12 @@ def build_parser() -> argparse.ArgumentParser:
     trust.add_argument("--fingerprint", help="Fingerprint to revoke, as `trust list` prints it (revoke).")
     trust.add_argument("--reason", default="operator", help="Reason recorded with a revocation.")
 
+    license_parser = subparsers.add_parser("license", help="Show the installed licence or install a new one (checked, confirmed, atomic).")
+    license_parser.add_argument("action", choices=["status", "install"])
+    license_parser.add_argument("file", nargs="?", help="Licence token file (install).")
+    license_parser.add_argument("--yes", action="store_true", help="Confirm without a prompt (needed without a terminal).")
+    license_parser.add_argument("--dry-run", action="store_true", help="Run every check, show the change, change nothing.")
+
     iam = subparsers.add_parser("iam", help="Host-side IAM helpers.")
     iam.add_argument("action", choices=["show-initial-admin-command", "set-password"])
     iam.add_argument("--email", default="admin@example.com")
@@ -769,6 +775,17 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit("trust revoke needs --fingerprint")
             trust_set.revoke(layout.state_dir, args.fingerprint, reason=args.reason)
         print(json.dumps(trust_set.describe(layout.state_dir), indent=2))
+        return 0
+    if args.command == "license":
+        from packetsafari_onprem import license_install
+
+        layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+        if args.action == "install":
+            if not args.file:
+                raise SystemExit("license install needs the licence token file: packetsafari-ops license install <file>")
+            print(json.dumps(license_install.install(layout, Path(args.file), args), indent=2))
+        else:
+            print(json.dumps(license_install.status(layout), indent=2))
         return 0
     if args.command == "rollback":
         print(json.dumps(rollback_release(args), indent=2))
