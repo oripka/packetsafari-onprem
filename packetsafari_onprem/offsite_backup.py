@@ -578,9 +578,10 @@ def restore(args) -> dict:
                                f"Install {source} or newer first, then restore.")
         ops.write_helper_status(layout, status="restoring", message=f"Restoring off-site backup {backup['id']}.")
         ops.restore_snapshot(layout, snapshot_dir, restore_data=True)
+        ops.wait_after_restore(layout, args)
         ops.write_helper_status(layout, status="ok", message=f"Restored off-site backup {backup['id']}.")
     return {"status": "restored", "id": backup["id"], "snapshot": str(snapshot_dir),
-            "message": "Database, capture storage and runtime metadata were restored and the services restarted. "
+            "message": "Database, capture storage and runtime metadata were restored; the services restarted and are healthy. "
                        f"The fetched copy stays in {snapshot_dir}; delete it once the system is confirmed healthy."}
 
 

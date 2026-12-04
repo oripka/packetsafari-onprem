@@ -505,12 +505,13 @@ def snapshot_files(layout, snapshot_dir: Path) -> list[str]:
     return copied
 
 
-def restore_files(layout, snapshot_dir: Path, *, say=None) -> dict:
+def restore_files(layout, snapshot_dir: Path, *, host_env: dict | None = None, say=None) -> dict:
     """Put the TLS files of a snapshot back, after its runtime.env was restored and before the services start.
 
-    When the restored runtime.env asks for TLS from files but neither the snapshot nor this host has the certificate
-    and key (a backup made before the TLS files were part of it), TLS is turned off so the frontend starts; the
-    operator turns it on again with ``packetsafari-ops tls enable``.
+    A snapshot without TLS material (made before the TLS files were part of backups) does not decide TLS: the
+    restored runtime.env gets this host's own TLS settings back (``host_env``, the runtime.env before the restore),
+    and this host's TLS files stay. Last resort, when the result still asks for TLS from files that do not exist:
+    TLS is turned off so the frontend starts, and the operator turns it on again with ``packetsafari-ops tls enable``.
     """
     if say is None:  # stdout carries the --json result of the restore command
         def say(message: str) -> None:
@@ -530,6 +531,18 @@ def restore_files(layout, snapshot_dir: Path, *, say=None) -> dict:
         _install_file(snapshot_dir / SNAPSHOT_TLS_STATE, state_path(layout), 0o600)
         restored.append(SNAPSHOT_TLS_STATE)
     env = parse_env_file(layout.runtime_env_path) if layout.runtime_env_path.exists() else {}
+    kept_host = False
+    if not restored and host_env and env:
+        for key in MANAGED_KEYS:
+            if host_env.get(key) is None:
+                env.pop(key, None)
+            else:
+                env[key] = str(host_env[key])
+        _write_env(layout, env)
+        kept_host = True
+        say("  The backup holds no TLS certificate or settings file (older backup): this host keeps its own TLS "
+            f"settings (PACKETSAFARI_TLS_MODE={env.get('PACKETSAFARI_TLS_MODE') or 'off'}, "
+            f"address {env.get('PACKETSAFARI_PUBLIC_BASE_URL') or env.get('APP_BASE_URL') or 'unchanged'}).")
     mode = str(env.get("PACKETSAFARI_TLS_MODE") or "off").strip().lower()
     missing = [name for name in (CERT_NAME, KEY_NAME) if not (tls_dir(layout) / name).is_file()]
     if mode == "files" and missing:
@@ -538,8 +551,8 @@ def restore_files(layout, snapshot_dir: Path, *, say=None) -> dict:
                    f"({', '.join(missing)} missing). TLS is now off so the application starts at {result.get('publicUrl')}; "
                    "turn it on again with `packetsafari-ops tls enable --mode files ...`.")
         say("  " + message)
-        return {"restored": restored, "tlsTurnedOff": True, "message": message}
-    return {"restored": restored, "tlsTurnedOff": False}
+        return {"restored": restored, "keptHostTls": kept_host, "tlsTurnedOff": True, "message": message}
+    return {"restored": restored, "keptHostTls": kept_host, "tlsTurnedOff": False}
 
 
 def disable(layout, *, restart=None, say=print) -> dict:

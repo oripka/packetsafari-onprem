@@ -6114,10 +6114,11 @@ def snapshot_runtime(layout: RuntimeLayout) -> Path:
             shutil.copy2(src, snapshot_dir / f"{prefix}{suffix}")
             shutil.copy2(src, layout.backup_dir / f"{prefix}-{stamp}{suffix}")
     from . import tls as tls_files  # certificate and key belong to the runtime.env that asks for them
-    tls_files.snapshot_files(layout, snapshot_dir)
+    tls_copied = tls_files.snapshot_files(layout, snapshot_dir)
     _write_json(
         snapshot_dir / "snapshot.json",
         {
+            "tlsFiles": tls_copied,
             "createdAt": utc_now(),
             "sourceRelease": _release_version(layout.release_manifest_path),
             "runtimeRoot": str(layout.runtime_root),
@@ -6476,6 +6477,7 @@ def record_backup_retention_outcome(
 
 
 def _restore_metadata_snapshot(layout: RuntimeLayout, snapshot_dir: Path) -> None:
+    host_env = parse_env_file(layout.runtime_env_path) if layout.runtime_env_path.exists() else {}
     mapping = {
         "release-manifest.json": layout.release_manifest_path,
         "runtime.env": layout.runtime_env_path,
@@ -6493,7 +6495,7 @@ def _restore_metadata_snapshot(layout: RuntimeLayout, snapshot_dir: Path) -> Non
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
     from . import tls as tls_files  # after runtime.env: it decides whether TLS from files can start
-    tls_files.restore_files(layout, snapshot_dir)
+    tls_files.restore_files(layout, snapshot_dir, host_env=host_env)
 
 
 def validate_data_snapshot(layout: RuntimeLayout, snapshot_dir: Path) -> None:
@@ -6573,8 +6575,57 @@ def restore_local_backup(args) -> dict:
     with upgrade_lock(layout):
         write_helper_status(layout, status="restoring", message=f"Restoring local backup {snapshot_dir.name}.")
         restore_snapshot(layout, snapshot_dir, restore_data=True)
+        wait_after_restore(layout, args)
         write_helper_status(layout, status="ok", message=f"Restored local backup {snapshot_dir.name}.")
     return {"status": "restored", "id": snapshot_dir.name, "sourceRelease": source, "snapshot": str(snapshot_dir)}
+
+
+RESTORE_EDGE_HEALTH_URL = "http://127.0.0.1:3000/api/v2/health"
+
+
+def wait_after_restore(layout: RuntimeLayout, args, *, timeout_seconds: int = 300) -> None:
+    """The same health wait as install and upgrade, through the frontend (the edge), not only the app port.
+
+    gaia gate 4 Dec 2026: restore printed "restored" with rc 0 while the frontend was in a restart loop.
+    """
+    try:
+        wait_for_health(url=RESTORE_EDGE_HEALTH_URL, timeout_seconds=timeout_seconds)
+        wait_for_agent_stream_gateway(layout, timeout_seconds=timeout_seconds)
+        wait_for_doctor_ok(args, timeout_seconds=timeout_seconds)
+    except RuntimeError as exc:
+        bad = _unhealthy_containers(layout)
+        raise RuntimeError(
+            "The data was restored, but the system is not healthy: "
+            + (f"containers not healthy: {', '.join(bad)}; " if bad else "")
+            + f"{exc}. Logs: docker logs <container>; check again: packetsafari-ops doctor."
+        ) from exc
+
+
+def _unhealthy_containers(layout: RuntimeLayout) -> list[str]:
+    try:
+        result = subprocess.run([*_compose_base_command(layout), "ps", "-a", "--format", "json"],
+                                check=False, text=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    rows: list[dict] = []
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        rows.extend(item if isinstance(item, list) else [item])
+    bad = []
+    for row in rows:
+        name, state = str(row.get("Name") or row.get("Service") or "?"), str(row.get("State") or "")
+        health, code = str(row.get("Health") or ""), row.get("ExitCode")
+        if state == "exited" and code == 0:
+            continue  # one-shot init containers
+        if state != "running" or health in ("unhealthy", "starting"):
+            bad.append(f"{name} ({state}{', ' + health if health else ''}{f', exit {code}' if state != 'running' else ''})")
+    return bad
 
 
 def latest_snapshot_dir(layout: RuntimeLayout) -> Path | None:
