@@ -579,8 +579,11 @@ def grant_app_state_files(layout: "RuntimeLayout") -> None:
         return
     state_dir = getattr(layout, "state_dir", None)
     if state_dir is not None and state_dir.is_dir() and not state_dir.is_symlink():
+        # Group write for the app's in-place rewrites; others keep read + traverse as before (0755 root), so operator and
+        # support scripts read release-line, version floor and licence status without sudo. Files keep their own modes:
+        # runtime.env and deployment-state.json 0640 below, secrets stay closed (gaia gate 20261204T204100).
         os.chown(state_dir, APP_UID, APP_GID)
-        state_dir.chmod(0o770)
+        state_dir.chmod(0o775)
     for path in (layout.runtime_env_path, layout.deployment_state_path):
         if path.exists() and not path.is_symlink():
             os.chown(path, APP_UID, APP_GID)
