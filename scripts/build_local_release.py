@@ -420,7 +420,7 @@ On the Ubuntu Server VM, install Docker Engine and the Compose plugin first, the
 ```bash
 export PACKETSAFARI_ONPREM_RAW_BASE=http://<mac-ip>:9000
 export PACKETSAFARI_ONPREM_ARCHIVE_URL=http://<mac-ip>:9000/packetsafari-onprem.tar.gz
-curl -fsSL http://<mac-ip>:9000/bootstrap.sh | sudo -E bash -s -- install \\
+curl -fsSL http://<mac-ip>:9000/bootstrap.sh | sudo env PACKETSAFARI_ONPREM_RAW_BASE="$PACKETSAFARI_ONPREM_RAW_BASE" PACKETSAFARI_ONPREM_ARCHIVE_URL="$PACKETSAFARI_ONPREM_ARCHIVE_URL" bash -s -- install \\
   --bundle http://<mac-ip>:9000/{bundle_name} \\
   --bundle-public-key http://<mac-ip>:9000/release-public.pem{trust_flag}
 ```

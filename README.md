@@ -84,15 +84,17 @@ packetsafari-ops upgrade --bundle /media/usb/packetsafari-10.0.1-offline.tar.zst
 packetsafari-ops rollback
 ```
 
+Pass environment variables to the bootstrap with `sudo env NAME=value ... bash`, not `sudo -E`: Ubuntu 26.04 ships sudo-rs, which ignores `-E`.
+
 For recovery, or before the installed wrapper exists, the same actions can be
 launched through bootstrap:
 
 ```bash
-curl -fsSL "https://<portal-presigned-url>/bootstrap.sh" | sudo -E bash -s -- update
+curl -fsSL "https://<portal-presigned-url>/bootstrap.sh" | sudo bash -s -- update
 ```
 
 ```bash
-curl -fsSL "https://<portal-presigned-url>/bootstrap.sh" | sudo -E bash -s -- upgrade --bundle ./packetsafari-10.0.1-offline.tar.zst
+curl -fsSL "https://<portal-presigned-url>/bootstrap.sh" | sudo bash -s -- upgrade --bundle ./packetsafari-10.0.1-offline.tar.zst
 ```
 
 `bootstrap.sh` first looks for `bootstrap-manifest.json` and
@@ -127,7 +129,9 @@ export PACKETSAFARI_ONPREM_RAW_BASE=https://downloads.example.com/packetsafari/o
 export PACKETSAFARI_ONPREM_ARCHIVE_URL=https://downloads.example.com/packetsafari/onprem/10.0.1/packetsafari-onprem.tar.gz
 export PACKETSAFARI_ONPREM_BOOTSTRAP_MANIFEST_URL=https://downloads.example.com/packetsafari/onprem/10.0.1/bootstrap-manifest.json
 export PACKETSAFARI_ONPREM_BEARER_TOKEN="$TOKEN"
-curl -fsSL "$PACKETSAFARI_ONPREM_RAW_BASE/bootstrap.sh" | sudo -E bash -s -- install \
+curl -fsSL "$PACKETSAFARI_ONPREM_RAW_BASE/bootstrap.sh" | sudo env PACKETSAFARI_ONPREM_RAW_BASE="$PACKETSAFARI_ONPREM_RAW_BASE" \
+  PACKETSAFARI_ONPREM_ARCHIVE_URL="$PACKETSAFARI_ONPREM_ARCHIVE_URL" PACKETSAFARI_ONPREM_BOOTSTRAP_MANIFEST_URL="$PACKETSAFARI_ONPREM_BOOTSTRAP_MANIFEST_URL" \
+  PACKETSAFARI_ONPREM_BEARER_TOKEN="$PACKETSAFARI_ONPREM_BEARER_TOKEN" bash -s -- install \
   --bundle https://downloads.example.com/packetsafari/releases/packetsafari-10.0.1-offline.tar.zst \
   --download-bearer-token "$TOKEN"
 ```
@@ -658,7 +662,8 @@ On the Ubuntu VM:
 export PACKETSAFARI_ONPREM_RAW_BASE=http://<mac-ip>:9000
 export PACKETSAFARI_ONPREM_ARCHIVE_URL=http://<mac-ip>:9000/packetsafari-onprem.tar.gz
 export PACKETSAFARI_ONPREM_BOOTSTRAP_MANIFEST_URL=http://<mac-ip>:9000/bootstrap-manifest.json
-curl -fsSL http://<mac-ip>:9000/bootstrap.sh | sudo -E bash -s -- install \
+curl -fsSL http://<mac-ip>:9000/bootstrap.sh | sudo env PACKETSAFARI_ONPREM_RAW_BASE="$PACKETSAFARI_ONPREM_RAW_BASE" \
+  PACKETSAFARI_ONPREM_ARCHIVE_URL="$PACKETSAFARI_ONPREM_ARCHIVE_URL" PACKETSAFARI_ONPREM_BOOTSTRAP_MANIFEST_URL="$PACKETSAFARI_ONPREM_BOOTSTRAP_MANIFEST_URL" bash -s -- install \
   --bundle http://<mac-ip>:9000/packetsafari-10.0.0-beta.14-offline.tar.zst \
   --bundle-public-key http://<mac-ip>:9000/release-public.pem \
   --allow-bundled-license-public-key
