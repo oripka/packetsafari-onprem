@@ -505,13 +505,14 @@ def fetch(layout, config: dict, backup: dict, destination_root: Path) -> Path:
             raise RuntimeError(f"Off-site backup {stamp} does not contain exactly one snapshot directory.")
         staged = work / "snapshot"
         shutil.move(str(found[0]), staged)
-        with (staged / STORAGE_STREAM_NAME).open("wb") as handle:
+        with ops._open_private_write(staged / STORAGE_STREAM_NAME) as handle:
             dump = subprocess.run([*_restic_base(layout, config), "dump", backup["parts"]["storage"], f"/{STORAGE_STREAM_NAME}"],
                                   env=_restic_env(layout, config), stdout=handle, stderr=subprocess.PIPE)
         if dump.returncode != 0:
             raise RuntimeError("restic could not read the capture storage archive: "
                                + dump.stderr.decode("utf-8", errors="replace").strip()[-400:])
         os.replace(staged, target)
+        ops._harden_backup_tree(target)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     # Sizes and SHA-256 digests recorded at backup time; fails before anything is replaced.

@@ -577,10 +577,42 @@ APP_GID = 4141
 def grant_app_state_files(layout: "RuntimeLayout") -> None:
     if os.geteuid() != 0:
         return
+    state_dir = getattr(layout, "state_dir", None)
+    if state_dir is not None and state_dir.is_dir() and not state_dir.is_symlink():
+        os.chown(state_dir, APP_UID, APP_GID)
+        state_dir.chmod(0o770)
     for path in (layout.runtime_env_path, layout.deployment_state_path):
         if path.exists() and not path.is_symlink():
             os.chown(path, APP_UID, APP_GID)
             path.chmod(0o640)
+
+
+def _harden_backup_tree(root: Path) -> None:
+    if root.is_symlink() or not root.exists():
+        return
+    if root.is_dir():
+        root.chmod(0o700)
+        for dirpath, dirnames, filenames in os.walk(root):
+            current = Path(dirpath)
+            if not current.is_symlink():
+                current.chmod(0o700)
+            for name in dirnames:
+                child = current / name
+                if not child.is_symlink():
+                    child.chmod(0o700)
+            for name in filenames:
+                child = current / name
+                if not child.is_symlink():
+                    child.chmod(0o600)
+    elif root.is_file():
+        root.chmod(0o600)
+
+
+def _open_private_write(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "wb")
 
 
 def _secret_paths(layout: "RuntimeLayout") -> list[Path]:
@@ -597,10 +629,9 @@ def harden_secret_modes(layout: "RuntimeLayout") -> None:
     if os.geteuid() != 0:
         return
     if layout.backup_dir.is_dir():
-        layout.backup_dir.chmod(0o700)
-        for child in layout.backup_dir.iterdir():
-            if child.is_dir() and not child.is_symlink():
-                child.chmod(0o700)
+        _harden_backup_tree(layout.backup_dir)
+    if layout.secrets_dir.is_dir() and not layout.secrets_dir.is_symlink():
+        layout.secrets_dir.chmod(0o700)
     for path in _secret_paths(layout):
         mode = path.stat().st_mode & 0o777
         if mode & 0o007:
@@ -663,6 +694,9 @@ def ensure_runtime_dirs(layout: RuntimeLayout) -> None:
         layout.bin_dir,
     ):
         path.mkdir(parents=True, exist_ok=True)
+    for private_dir in (layout.backup_dir, layout.secrets_dir):
+        if private_dir.is_dir() and not private_dir.is_symlink():
+            private_dir.chmod(0o700)
 
 
 def supports_onprem_host_actions(layout: RuntimeLayout) -> bool:
@@ -4613,7 +4647,7 @@ def docker_compose_run(
         command.extend(["-v", volume])
     command.extend([service, *args])
     stdin = stdin_path.open("rb") if stdin_path else None
-    stdout = stdout_path.open("wb") if stdout_path else None
+    stdout = _open_private_write(stdout_path) if stdout_path else None
     try:
         subprocess.run(command, check=True, stdin=stdin,
                        stdout=stdout if stdout is not None else (sys.stderr if log_output else None))
@@ -4656,7 +4690,7 @@ def docker_compose_exec(
         command.extend(["-e", f"{key}={value}"])
     command.extend([service, *args])
     stdin = stdin_path.open("rb") if stdin_path else None
-    stdout = stdout_path.open("wb") if stdout_path else None
+    stdout = _open_private_write(stdout_path) if stdout_path else None
     try:
         subprocess.run(command, check=True, stdin=stdin, stdout=stdout)
     finally:
@@ -5660,6 +5694,7 @@ def backup_now(args) -> dict:
     if getattr(args, "scheduled", False):
         snapshot["purpose"] = "scheduled"
         _write_json(snapshot_dir / "snapshot.json", snapshot)
+        (snapshot_dir / "snapshot.json").chmod(0o600)
         keep = int(getattr(args, "keep", 0) or 0)
         if keep > 0:
             # Only backups the nightly schedule made; upgrade snapshots (rollback points) and manual backups stay.
@@ -6098,9 +6133,8 @@ def snapshot_runtime(layout: RuntimeLayout) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     snapshot_dir = layout.backup_dir / stamp
     snapshot_dir.mkdir(parents=True, exist_ok=True)
-    if os.geteuid() == 0:
-        layout.backup_dir.chmod(0o700)
-        snapshot_dir.chmod(0o700)
+    layout.backup_dir.chmod(0o700)
+    snapshot_dir.chmod(0o700)
     for src, prefix, suffix in (
         (layout.release_manifest_path, "release-manifest", ".json"),
         (layout.runtime_env_path, "runtime", ".env"),
@@ -6113,8 +6147,12 @@ def snapshot_runtime(layout: RuntimeLayout) -> Path:
         (layout.production_ironproxy_config_path, "ironproxy-config", ".yaml"),
     ):
         if src.exists():
-            shutil.copy2(src, snapshot_dir / f"{prefix}{suffix}")
-            shutil.copy2(src, layout.backup_dir / f"{prefix}-{stamp}{suffix}")
+            dst_snapshot = snapshot_dir / f"{prefix}{suffix}"
+            dst_flat = layout.backup_dir / f"{prefix}-{stamp}{suffix}"
+            shutil.copy2(src, dst_snapshot)
+            shutil.copy2(src, dst_flat)
+            dst_snapshot.chmod(0o600)
+            dst_flat.chmod(0o600)
     from . import tls as tls_files  # certificate and key belong to the runtime.env that asks for them
     tls_copied = tls_files.snapshot_files(layout, snapshot_dir)
     _write_json(
@@ -6127,6 +6165,7 @@ def snapshot_runtime(layout: RuntimeLayout) -> Path:
             "schemaVersion": 1,
         },
     )
+    _harden_backup_tree(snapshot_dir)
     return snapshot_dir
 
 
@@ -6255,7 +6294,10 @@ def backup_extra_data(layout: RuntimeLayout, snapshot_dir: Path) -> bool:
     present = [sub for sub in storage_contract.EXTRA_BACKUP_DIRECTORIES if (data_root / sub).exists()]
     if not present:
         return False
-    subprocess.run(["tar", "-C", str(data_root), "-cpf", str(snapshot_dir / EXTRA_DATA_ARCHIVE), *present], check=True)
+    archive = snapshot_dir / EXTRA_DATA_ARCHIVE
+    subprocess.run(["tar", "-C", str(data_root), "-cpf", str(archive), *present], check=True)
+    if archive.exists() and not archive.is_symlink():
+        archive.chmod(0o600)
     return True
 
 
@@ -6300,6 +6342,7 @@ def complete_full_backup(layout: RuntimeLayout, snapshot_dir: Path) -> None:
             },
         },
     )
+    _harden_backup_tree(snapshot_dir)
 
 
 def record_external_backup_proof(snapshot_dir: Path, proof: dict[str, object]) -> None:
@@ -6312,6 +6355,7 @@ def record_external_backup_proof(snapshot_dir: Path, proof: dict[str, object]) -
             "completedAt": utc_now(),
         },
     )
+    (snapshot_dir / "snapshot.json").chmod(0o600)
 
 
 def _verified_full_backup(snapshot_dir: Path) -> bool:
