@@ -251,7 +251,7 @@ def validate_shared(old, new):
         raise ValueError('The front service changes between the Python backend and the Go app; explicit maintenance required')
     members = cohort(new['services'])
     for service in set(old['services']) | set(new['services']):
-        if service in members or service in (LEGACY_ENGINE_SERVICE, 'init', 'app-init', 'storage-init'):
+        if service in members or service in (LEGACY_ENGINE_SERVICE, 'init', 'app-init', 'storage-init', 'storage-shell'):
             continue
         if old['services'].get(service) != new['services'].get(service):
             raise ValueError(f'{service} changed and has no qualified overlap/drain contract; explicit maintenance required')

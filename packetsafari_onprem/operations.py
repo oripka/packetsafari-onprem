@@ -644,9 +644,14 @@ def secret_mode_report(layout: "RuntimeLayout") -> dict:
         if path.stat().st_mode & 0o007:
             problems.append(f"{path} is readable by every local user")
     if layout.backup_dir.is_dir():
-        for path in [layout.backup_dir, *[c for c in layout.backup_dir.iterdir() if c.is_dir() and not c.is_symlink()]]:
-            if path.stat().st_mode & 0o077:
-                problems.append(f"{path} is open to other users (backups hold the database dump)")
+        for dirpath, dirnames, filenames in os.walk(layout.backup_dir):
+            current = Path(dirpath)
+            if not current.is_symlink() and current.stat().st_mode & 0o077:
+                problems.append(f"{current} is open to other users (backups hold the database dump)")
+            for name in filenames:
+                child = current / name
+                if not child.is_symlink() and child.stat().st_mode & 0o077:
+                    problems.append(f"{child} is open to other users (backups hold sensitive material)")
     return {"ok": not problems, "problems": problems[:10],
             "message": "Secret files and backups are closed to other users." if not problems
             else "Run `sudo packetsafari-ops upgrade` or `chmod -R go-rwx` on the listed paths."}
@@ -5646,10 +5651,10 @@ def storage_migrate(args) -> dict:
                 copied[volume] = {"hostPath": str(target), "files": 0, "bytes": 0, "skipped": "volume did not exist"}
                 continue
             rendered = _rendered_compose_services(layout)
-            if volume in STORAGE_INIT_VOLUMES and "app" in rendered and "storage-init" in rendered:
-                # The Go set has no backend and no shell in its images; its storage-init
-                # (postgres image: sh, cp) mounts these volumes.
-                service = "storage-init"
+            if volume in STORAGE_INIT_VOLUMES and "app" in rendered:
+                shell_service = "storage-shell" if "storage-shell" in rendered else "storage-init"
+                if shell_service in rendered:
+                    service = shell_service
             if service not in rendered:
                 copied[volume] = {"hostPath": str(target), "files": 0, "bytes": 0, "skipped": f"service {service} not rendered"}
                 continue
@@ -6254,17 +6259,22 @@ def _align_postgres_role_password(layout: RuntimeLayout, postgres: dict[str, str
 
 
 def storage_shell_service(layout: RuntimeLayout) -> str:
-    """The service whose image has a shell and mounts /storage: backend (Python set) or storage-init (Go set)."""
-    return "storage-init" if _runs_go_set(layout) else "backend"
+    if not _runs_go_set(layout):
+        return "backend"
+    rendered = _compose_service_names(layout)
+    return "storage-shell" if "storage-shell" in rendered else "storage-init"
 
 
 def backup_storage(layout: RuntimeLayout, snapshot_dir: Path) -> None:
     docker_compose_run(
         layout,
         storage_shell_service(layout),
-        ["sh", "-c", "tar -C /storage --exclude=./onprem -cpf /backup/storage.tar ."],
+        ["sh", "-c", "umask 077 && tar -C /storage --exclude=./onprem -cpf /backup/storage.tar ."],
         extra_volumes=[f"{snapshot_dir}:/backup"],
     )
+    archive = snapshot_dir / "storage.tar"
+    if archive.exists() and not archive.is_symlink():
+        archive.chmod(0o600)
 
 
 def restore_storage(layout: RuntimeLayout, snapshot_dir: Path) -> None:

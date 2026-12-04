@@ -107,7 +107,6 @@ _PYTHON_ENGINE_PROCESS = {
         "c.request('GET','/healthz'); r=c.getresponse(); r.read(1024); sys.exit(0 if 200 <= r.status < 300 else 1)\"",
     ]),
     "engine_hardening": "",
-    "engine_tmp_volume": "",
 }
 # `packet-engine gateway` (image FROM scratch): no shell, so the health check is the
 # binary's own GET /healthz mode (3 s timeout, exit 0/1).
@@ -116,16 +115,30 @@ _RUST_ENGINE_PROCESS = {
     "engine_healthcheck": json.dumps(["CMD", "/usr/local/bin/packet-engine", "gateway", "--health"]),
     # Hardening (2 Dec 2026): read-only root; large temp data (inflated captures, maps) on a per-container
     # disk volume at /tmp, not tmpfs.
-    "engine_hardening": "    read_only: true\n    cap_drop: [ALL]\n    security_opt: [\"no-new-privileges:true\"]",
-    "engine_tmp_volume": "      - /tmp",
+    "engine_hardening": (
+        "    read_only: true\n"
+        "    cap_drop: [ALL]\n"
+        "    security_opt: [\"no-new-privileges:true\"]"
+    ),
 }
 
 
-def _engine_topology(engine_service: str, rust: bool = False, capture_access_url: str = "http://backend:80") -> dict[str, str]:
+def _engine_topology(
+    engine_service: str,
+    rust: bool = False,
+    capture_access_url: str = "http://backend:80",
+    host_runtime_root: str = "/opt/packetsafari",
+    container_runtime_root: str = "/storage/onprem",
+) -> dict[str, str]:
     """Service settings that differ between a release after the rename (standalone
     engine service, worker forwards to it) and one before it (unchanged topology).
     `rust`: the packet-engine image runs `packet-engine gateway` instead of the Python
     service (compose_defaults.engine_service_runs_rust)."""
+    extra_volumes = (
+        "      - /tmp"
+        if rust
+        else f'      - "{host_runtime_root}:{container_runtime_root}"'
+    )
     if engine_service == LEGACY_ENGINE_SERVICE:
         return {
             "worker_engine_environment": "",
@@ -136,6 +149,7 @@ def _engine_topology(engine_service: str, rust: bool = False, capture_access_url
                 '      PACKETSAFARI_RUNTIME_POSTGRES_ENABLED: "true"'
             ),
             **_PYTHON_ENGINE_PROCESS,
+            "engine_extra_volumes": extra_volumes,
             "engine_postgres_dependency": "      postgres:\n        condition: service_healthy",
             "engine_network_aliases": "",
         }
@@ -157,6 +171,7 @@ def _engine_topology(engine_service: str, rust: bool = False, capture_access_url
             f'      PACKETSAFARI_CAPTURE_ACCESS_URL: "{capture_access_url}"'
         ),
         **(_RUST_ENGINE_PROCESS if rust else _PYTHON_ENGINE_PROCESS),
+        "engine_extra_volumes": extra_volumes,
         "engine_postgres_dependency": "",
         # The old host name stays for one release (NO_PROXY lists name both); remove
         # the alias after the first release that ships the rename to packet-engine.
@@ -201,7 +216,7 @@ def _select_service_set(compose_text: str, go: bool) -> str:
             compose_text = _remove_service_block(compose_text, service)
         return compose_text.replace("\n  storage-init-go:\n", "\n  storage-init:\n", 1)
     # Both sets name their worker "worker": the template keeps the Python one as worker-python.
-    for service in (*GO_SERVICES, "storage-init-go"):
+    for service in (*GO_SERVICES, "storage-init-go", "storage-shell"):
         compose_text = _remove_service_block(compose_text, service)
     return compose_text.replace(f"\n  {PYTHON_WORKER_TEMPLATE_SERVICE}:\n", "\n  worker:\n", 1)
 
@@ -259,8 +274,13 @@ def main(argv: list[str] | None = None) -> int:
         # own engine image ran it from the worker image (compose_defaults.engine_release).
         "engine_service": engine_service,
         "packet_engine_image": engine_image,
-        **_engine_topology(engine_service, rust_engine,
-                           "http://app:8080" if go else "http://backend:80"),
+        **_engine_topology(
+            engine_service,
+            rust_engine,
+            "http://app:8080" if go else "http://backend:80",
+            host_runtime_root=args.host_runtime_root,
+            container_runtime_root=args.container_runtime_root,
+        ),
         "app_image": image_ref(images, "app"),
         # Quoted YAML scalar: version-bounded checks in the Go set read PACKETSAFARI_VERSION (no app-version.json in the image).
         "release_version": json.dumps(str(manifest.get("version") or "")),
@@ -281,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
         "vector_image": image_ref(images, "vector", "timberio/vector:0.39.0-alpine"),
         "agent_runner_apparmor": args.agent_runner_apparmor,
         "runtime_env_path": args.runtime_env_path,
+        "runtime_env_dir": str(Path(args.runtime_env_path).parent),
+        "runtime_env_name": Path(args.runtime_env_path).name,
         "ironproxy_env_path": args.ironproxy_env_path,
         "host_runtime_root": args.host_runtime_root,
         "container_runtime_root": args.container_runtime_root,

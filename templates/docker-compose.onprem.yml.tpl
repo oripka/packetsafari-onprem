@@ -100,51 +100,45 @@ services:
         ipv4_address: 172.20.0.24
 
   storage-init-go:
-    # Go set: rendered as "storage-init" in place of the block above (scripts/render_compose.py).
-    # Directory setup only, like setvolumepermissions.sh in the Python set: create the storage
-    # directories, give them to the app user (backendu 4242, backendg 4141) and repair ownership
-    # in the bounded runtime trees. The Go images have no shell, so it runs in the postgres
-    # image (sh, find, chown). The embedded security content is activated by app-init
-    # (`packetsafari-api init`, D23). Not ported: the capture-probe release seed (probe off in builds).
-    image: "{{ postgres_image }}"
+    image: "{{ app_image }}"
     container_name: packetsafari-storage-init
     user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
     restart: "no"
     logging: *packetsafari-journald-logging
     environment:
       PACKETSAFARI_STORAGE_SUBDIRS: "upload upload/archive colorrules temporary avatars uploadchunk capture-agent anoncap agent-visual-reports admin intelligence intelligence/ja4 intelligence/suricata intelligence/suricata/rules intelligence/suricata/update runtime logs analysis analysis/runtime analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine onprem onprem/state onprem/env onprem/secrets"
       PACKETSAFARI_STORAGE_REPAIR_SUBDIRS: "uploadchunk upload/archive capture-agent anoncap agent-visual-reports intelligence analysis/runtime/primary analysis/runtime/typed analysis/runtime/typed-securityscan analysis/runtime/typed-shared analysis/runtime/match-bitsets analysis/runtime/sql-artifacts analysis/runtime/ids-alerts analysis/runtime/packetstats-checkpoints analysis/runtime/native-analysis analysis/runtime/.native-fact-staging analysis/runtime/.capture-generation-quarantine"
-    command:
-      - /bin/sh
-      - -ec
-      - |
-        prepare() {
-          root="$$1"; subdirs="$$2"; repair="$$3"
-          for d in "" $$subdirs; do
-            mkdir -p "$$root/$$d"
-            chown 4242:4141 "$$root/$$d"
-            chmod u+rwx,g+rwx "$$root/$$d"
-          done
-          for d in $$repair; do
-            case "$$d" in /*|*..*) echo "Invalid storage repair subdirectory: $$d" >&2; exit 1 ;; esac
-            if [ -d "$$root/$$d" ]; then
-              find "$$root/$$d" -xdev \( ! -uid 4242 -o ! -gid 4141 \) -exec chown -h 4242:4141 {} +
-            fi
-          done
-        }
-        prepare /storage "$$PACKETSAFARI_STORAGE_SUBDIRS" "$$PACKETSAFARI_STORAGE_REPAIR_SUBDIRS"
-        prepare /var/lib/packetsafari/codex "sqlite" "."
-        # agent-runner (4242) creates its socket here; a new named volume is root-owned.
-        prepare /run/packetsafari-harness "" "."
-        # script-sandbox runs as 4242 since 3 Dec 2026; volumes created by the old root sandbox are root-owned.
-        prepare /workspaces "" "."
-        # The embedded security content is activated by app-init (`packetsafari-api init`, D23).
+    command: ["storage-init"]
     volumes:
       - packetsafari-storage:/storage
       - packetsafari-codexruntime:/var/lib/packetsafari/codex
       - packetsafari-agent-harness-runtime:/run/packetsafari-harness
       - packetsafari-agentcli-workspaces:/workspaces
-      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
+    network_mode: none
+
+  storage-shell:
+    image: "{{ postgres_image }}"
+    container_name: packetsafari-storage-shell
+    profiles: ["tools"]
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    logging: *packetsafari-journald-logging
+    entrypoint: [""]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    volumes:
+      - packetsafari-storage:/storage
+      - packetsafari-codexruntime:/var/lib/packetsafari/codex
+      - packetsafari-agent-harness-runtime:/run/packetsafari-harness
+      - packetsafari-agentcli-workspaces:/workspaces
     network_mode: none
 
   agent-stream-gateway:
@@ -509,6 +503,7 @@ services:
     environment:
       # Release version for version-bounded checks (security content compatibility); the Go images carry no app-version.json.
       PACKETSAFARI_VERSION: {{ release_version }}
+      PACKETSAFARI_ONPREM_ENV_PATH: "{{ container_runtime_root }}/env/{{ runtime_env_name }}"
       # One program, role by switch (Go D24); split: this container serves HTTP, the worker container runs jobs.
       PACKETSAFARI_APP_ROLE: api
       PACKETSAFARI_GO_LISTEN: ":8080"
@@ -556,12 +551,13 @@ services:
       - packetsafari-agentcli-runtime:/run/packetsafari-cli:ro
       # Read-write: follow-up chat writes the per-thread provider binding here in api role (2 Dec 2026).
       - packetsafari-codexruntime:/var/lib/packetsafari/codex
-      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
-      - "{{ host_runtime_root }}/configuration/iron-proxy:/app/configuration/iron-proxy"
-      - "{{ host_runtime_root }}/configuration/egress-allowlist.production.yaml:/app/configuration/egress-allowlist.production.yaml"
-      - "{{ host_runtime_root }}/configuration/approved-ai-egress-hosts.json:/app/configuration/approved-ai-egress-hosts.json"
-      - "{{ host_runtime_root }}/configuration/approved-identity-egress-hosts.json:/app/configuration/approved-identity-egress-hosts.json"
-      - "{{ host_runtime_root }}/configuration/approved-intelligence-egress-hosts.json:/app/configuration/approved-intelligence-egress-hosts.json"
+      - "{{ host_runtime_root }}/state:{{ container_runtime_root }}/state"
+      # The env directory, not the file: packetsafari-ops replaces runtime.env atomically, a file mount would keep the old inode.
+      - "{{ runtime_env_dir }}:{{ container_runtime_root }}/env"
+      - "{{ host_runtime_root }}/configuration/egress-allowlist.production.yaml:/app/configuration/egress-allowlist.production.yaml:ro"
+      - "{{ host_runtime_root }}/configuration/approved-ai-egress-hosts.json:/app/configuration/approved-ai-egress-hosts.json:ro"
+      - "{{ host_runtime_root }}/configuration/approved-identity-egress-hosts.json:/app/configuration/approved-identity-egress-hosts.json:ro"
+      - "{{ host_runtime_root }}/configuration/approved-intelligence-egress-hosts.json:/app/configuration/approved-intelligence-egress-hosts.json:ro"
       - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro
     depends_on:
       storage-init:
@@ -698,12 +694,11 @@ services:
       - packetsafari-agentcli-runtime:/run/packetsafari-cli:ro
       - packetsafari-codexruntime:/var/lib/packetsafari/codex
       - packetsafari-agent-harness-runtime:/run/packetsafari-harness
-      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
-      - "{{ host_runtime_root }}/configuration/iron-proxy:/app/configuration/iron-proxy"
-      - "{{ host_runtime_root }}/configuration/egress-allowlist.production.yaml:/app/configuration/egress-allowlist.production.yaml"
-      - "{{ host_runtime_root }}/configuration/approved-ai-egress-hosts.json:/app/configuration/approved-ai-egress-hosts.json"
-      - "{{ host_runtime_root }}/configuration/approved-identity-egress-hosts.json:/app/configuration/approved-identity-egress-hosts.json"
-      - "{{ host_runtime_root }}/configuration/approved-intelligence-egress-hosts.json:/app/configuration/approved-intelligence-egress-hosts.json"
+      - "{{ host_runtime_root }}/state:{{ container_runtime_root }}/state"
+      - "{{ host_runtime_root }}/configuration/egress-allowlist.production.yaml:/app/configuration/egress-allowlist.production.yaml:ro"
+      - "{{ host_runtime_root }}/configuration/approved-ai-egress-hosts.json:/app/configuration/approved-ai-egress-hosts.json:ro"
+      - "{{ host_runtime_root }}/configuration/approved-identity-egress-hosts.json:/app/configuration/approved-identity-egress-hosts.json:ro"
+      - "{{ host_runtime_root }}/configuration/approved-intelligence-egress-hosts.json:/app/configuration/approved-intelligence-egress-hosts.json:ro"
       - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro
     depends_on:
 {{ script_sandbox_dependency }}
@@ -803,8 +798,7 @@ services:
       start_period: 30s
     volumes:
       - packetsafari-storage:/storage
-      - "{{ host_runtime_root }}:{{ container_runtime_root }}"
-{{ engine_tmp_volume }}
+{{ engine_extra_volumes }}
     depends_on:
       storage-init:
         condition: service_completed_successfully
