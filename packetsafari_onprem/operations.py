@@ -7481,7 +7481,7 @@ def _identity_target(url: str) -> dict[str, object]:
     port = parts.port or (443 if scheme == "https" else 80)
     netloc = f"[{host}]" if ":" in host else host
     origin = f"{scheme}://{netloc}" + ("" if port == (443 if scheme == "https" else 80) else f":{port}")
-    return {"url": url, "scheme": scheme, "host": host, "port": port, "path": parts.path or "/", "origin": origin}
+    return {"url": url, "scheme": scheme, "host": host, "port": port, "path": (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), "origin": origin}
 
 
 def _identity_probe_urls(protocol: str, url: str) -> list[str]:
@@ -7663,6 +7663,7 @@ def identity_egress_check(layout: RuntimeLayout, runtime_env: dict[str, str]) ->
         refused = [report for report in reports if report.get("refusedBy")]
         if refused:
             out["refusedBy"] = refused[0]["refusedBy"]
+            out["proxyConfig"] = str(layout.production_ironproxy_config_path)
         return out | {"ok": False, "message": "IdP not reachable through the proxy: " + "; ".join(problems)}
     return out | {"ok": True, "message": f"IdP reachable through the proxy ({len(reports)} endpoint(s))."}
 

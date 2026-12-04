@@ -87,7 +87,7 @@ def _frontend_acme_values(runtime_env: dict[str, str], go: bool = False) -> dict
         "frontend_acme_environment": (
             '      HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"\n'
             '      HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"\n'
-            f'      NO_PROXY: "localhost,127.0.0.1,::1,{"app" if go else "backend,agent-stream-gateway"},packet-engine,packet-gateway,.svc.packetsafari.internal,172.20.0.0/24"\n'
+            f'      NO_PROXY: "localhost,127.0.0.1,::1,{"app" if go else "backend,agent-stream-gateway"},packet-engine,packet-gateway,.svc.packetsafari.internal"\n'
             "      PACKETSAFARI_TLS_ACME_PROXY_CA_FILE: /etc/packetsafari/egress-proxy/ca.crt"
         ),
         "frontend_acme_volume": "      - packetsafari-egress-proxy-certs:/etc/packetsafari/egress-proxy:ro",

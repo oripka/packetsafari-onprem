@@ -352,6 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
             "approve-identity-host",
             "remove-identity-host",
             "list-identity-hosts",
+            "sync-identity-hosts",
             "mode",
         ],
     )
@@ -801,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "egress":
         if args.action == "mode" and not args.egress_mode:
             parser.error("egress mode requires allowlist or unrestricted")
-        if args.action not in {"list-intelligence-hosts", "list-ai-hosts", "list-identity-hosts", "mode"} and not str(args.url or "").strip():
+        if args.action not in {"list-intelligence-hosts", "list-ai-hosts", "list-identity-hosts", "sync-identity-hosts", "mode"} and not str(args.url or "").strip():
             parser.error(f"egress {args.action} requires --url")
         print(json.dumps(operate_intelligence_egress(args), indent=2))
         return 0

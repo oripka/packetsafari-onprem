@@ -233,6 +233,7 @@ packetsafari-ops egress approve-ai-host --url https://llm.example.com/v1 --organ
 packetsafari-ops egress remove-ai-host --url https://llm.example.com/v1 --organization-id TEAM_ID
 packetsafari-ops egress list-identity-hosts
 packetsafari-ops egress approve-identity-host --url https://identity.example.com
+packetsafari-ops egress sync-identity-hosts
 packetsafari-ops egress mode unrestricted
 packetsafari-ops egress mode allowlist
 packetsafari-ops iam show-initial-admin-command --email admin@example.com
@@ -253,6 +254,16 @@ link-local destinations are rejected. Use `--organization-id` for a SaaS AI team
 omitting it grants deployment-wide application access. Removing the last scoped
 AI grant removes the destination unless another purpose or baseline retains it.
 Identity approvals apply deployment-wide. `--base-url` is an alias for `--url`.
+`egress sync-identity-hosts` derives the identity hosts from the SSO settings in
+runtime.env (OIDC issuer or SAML metadata URL) and, when the stack runs, the JWKS
+and token endpoint hosts from the OIDC discovery document read through the egress
+proxy; hosts already approved are left alone, so it is safe to rerun. The setup
+wizard runs it after the identity step. `doctor` reports `idp_reachable_through_proxy`
+(a warning, never blocking): it fetches the discovery or metadata URL through the
+proxy from the app container's network namespace and, when the proxy refuses,
+names the refusing transform from the proxy's audit log (`rejected_by`, normally
+`allowlist`) and the refused host. It also flags `PACKETSAFARI_EGRESS_NO_PROXY`
+entries that are not compose-internal names.
 The commands preserve unrelated proxy transforms and do not extend secret
 injection to approved hosts. Configure the destination's own API key.
 

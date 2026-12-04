@@ -500,6 +500,20 @@ def step_identity(ctx: SetupContext) -> None:
             "PACKETSAFARI_IDENTITY_SAML_IDP_CERTIFICATE_SHA256": ask_text(ctx, "saml_idp_cert_sha256", "IdP certificate SHA-256", required=True),
         })
     _save_draft(ctx, values)
+    url = str(values.get("PACKETSAFARI_IDENTITY_OIDC_ISSUER_URL") or values.get("PACKETSAFARI_IDENTITY_SAML_METADATA_URL") or "")
+    if url and _host_needs_approval(url):
+        from . import operations
+        try:
+            result = operations.sync_identity_egress(ctx.args, [url], approved_by="packetsafari-ops setup")
+        except Exception as exc:
+            raise SetupError(f"Approving outbound access to the identity provider failed: {exc}",
+                             command=operations.IDENTITY_SYNC_COMMAND,
+                             suggestion="Check the URL. Loopback, metadata and link-local addresses are refused.") from exc
+        hosts = [*result.get("approved", []), *result.get("alreadyApproved", [])]
+        _ok("Outbound access through the egress proxy: " + (", ".join(hosts) or "nothing to approve"))
+        if mode == "oidc" and (result.get("discovery") or {}).get("status") != "checked":
+            _warn("The OIDC discovery document was not read through the proxy yet; JWKS and token hosts on other "
+                  f"hostnames are approved by `{operations.IDENTITY_SYNC_COMMAND}` once the stack runs (`packetsafari-ops doctor` checks it).")
     _ok({"local": "Local accounts", "oidc": "OpenID Connect", "saml": "SAML"}[mode])
 
 

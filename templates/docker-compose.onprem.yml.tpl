@@ -237,7 +237,7 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal,172.20.0.0/24}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
@@ -317,7 +317,7 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal,172.20.0.0/24}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,backend,agent-stream-gateway,worker,postgres,redis,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
@@ -536,7 +536,7 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,app,worker,postgres,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal,172.20.0.0/24}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,app,worker,postgres,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
@@ -678,7 +678,7 @@ services:
       PACKETSAFARI_EGRESS_PROXY_URL: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTP_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
       HTTPS_PROXY: "${PACKETSAFARI_EGRESS_PROXY_URL:-http://egress-proxy:10000}"
-      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,app,worker,postgres,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal,172.20.0.0/24}"
+      NO_PROXY: "${PACKETSAFARI_EGRESS_NO_PROXY:-localhost,127.0.0.1,::1,app,worker,postgres,packet-engine,packet-gateway,storage-init,egress-proxy,.svc.packetsafari.internal}"
       SSL_CERT_FILE: /etc/packetsafari/egress-proxy/ca.crt
       REQUESTS_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
       CURL_CA_BUNDLE: /etc/packetsafari/egress-proxy/ca.crt
