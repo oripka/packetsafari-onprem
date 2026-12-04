@@ -477,12 +477,78 @@ def enable(layout, *, mode: str, hostname: str, cert: str = "", key: str = "", e
             "restarted": restart is not None, "urlChanged": url_changed}
 
 
+# -- backup and restore ----------------------------------------------------------
+# A backup copies runtime.env; with PACKETSAFARI_TLS_MODE=files the certificate and key under configuration/tls are
+# part of the same configuration. Without them a restore onto a fresh host starts a frontend that refuses to run
+# ("no certificate at /etc/packetsafari/tls/fullchain.pem", gaia gate 4 Dec 2026). ACME state is not copied: nginx
+# obtains a new certificate on the restored host.
+
+SNAPSHOT_TLS_DIR = "tls"
+SNAPSHOT_TLS_STATE = "tls-state.json"
+_SNAPSHOT_FILES = ((CERT_NAME, 0o644), (KEY_NAME, 0o600), (ACME_CA_NAME, 0o644))
+
+
+def snapshot_files(layout, snapshot_dir: Path) -> list[str]:
+    """Copy the TLS files and tls.json into a backup snapshot directory. Returns the names copied."""
+    copied: list[str] = []
+    source = tls_dir(layout)
+    target = Path(snapshot_dir) / SNAPSHOT_TLS_DIR
+    for name, file_mode in _SNAPSHOT_FILES:
+        if (source / name).is_file():
+            target.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(target, 0o700)
+            _install_file(source / name, target / name, file_mode)
+            copied.append(name)
+    if state_path(layout).is_file():
+        _install_file(state_path(layout), Path(snapshot_dir) / SNAPSHOT_TLS_STATE, 0o600)
+        copied.append(SNAPSHOT_TLS_STATE)
+    return copied
+
+
+def restore_files(layout, snapshot_dir: Path, *, say=None) -> dict:
+    """Put the TLS files of a snapshot back, after its runtime.env was restored and before the services start.
+
+    When the restored runtime.env asks for TLS from files but neither the snapshot nor this host has the certificate
+    and key (a backup made before the TLS files were part of it), TLS is turned off so the frontend starts; the
+    operator turns it on again with ``packetsafari-ops tls enable``.
+    """
+    if say is None:  # stdout carries the --json result of the restore command
+        def say(message: str) -> None:
+            print(message, file=__import__("sys").stderr)
+    snapshot_dir = Path(snapshot_dir)
+    restored: list[str] = []
+    source = snapshot_dir / SNAPSHOT_TLS_DIR
+    for name, file_mode in _SNAPSHOT_FILES:
+        if (source / name).is_file():
+            directory = tls_dir(layout)
+            directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+            _install_file(source / name, directory / name, file_mode)
+            restored.append(name)
+    if (snapshot_dir / SNAPSHOT_TLS_STATE).is_file():
+        state_path(layout).parent.mkdir(parents=True, exist_ok=True)
+        _install_file(snapshot_dir / SNAPSHOT_TLS_STATE, state_path(layout), 0o600)
+        restored.append(SNAPSHOT_TLS_STATE)
+    env = parse_env_file(layout.runtime_env_path) if layout.runtime_env_path.exists() else {}
+    mode = str(env.get("PACKETSAFARI_TLS_MODE") or "off").strip().lower()
+    missing = [name for name in (CERT_NAME, KEY_NAME) if not (tls_dir(layout) / name).is_file()]
+    if mode == "files" and missing:
+        result = disable(layout, restart=None, say=say)
+        message = ("The backup asks for TLS from certificate files, but it holds no certificate and this host has none "
+                   f"({', '.join(missing)} missing). TLS is now off so the application starts at {result.get('publicUrl')}; "
+                   "turn it on again with `packetsafari-ops tls enable --mode files ...`.")
+        say("  " + message)
+        return {"restored": restored, "tlsTurnedOff": True, "message": message}
+    return {"restored": restored, "tlsTurnedOff": False}
+
+
 def disable(layout, *, restart=None, say=print) -> dict:
     """Back to what the install had before ``enable`` (plain HTTP, or TLS in front of PacketSafari)."""
     env = parse_env_file(layout.runtime_env_path)
     if str(env.get("PACKETSAFARI_TLS_MODE") or "off").lower() in {"", "off"}:
         return {"changed": False, "message": "TLS in the frontend container is already off."}
     previous = _read_state(layout).get("previous") or {}
+    domain = str(env.get("PACKETSAFARI_TLS_DOMAIN") or "").strip()
     for key in MANAGED_KEYS:
         value = previous.get(key)
         if value is None:
@@ -492,7 +558,7 @@ def disable(layout, *, restart=None, say=print) -> dict:
     env["PACKETSAFARI_TLS_MODE"] = "off"
     public_url = str(env.get("PACKETSAFARI_PUBLIC_BASE_URL") or "")
     if not public_url:
-        host = socket.getfqdn() or "localhost"
+        host = domain or socket.getfqdn() or "localhost"
         env["APP_BASE_URL"] = env["PACKETSAFARI_PUBLIC_BASE_URL"] = public_url = f"http://{host}:3000"
     if not public_url.startswith("https://"):
         env["PACKETSAFARI_AUTH_COOKIE_SECURE"] = "false"

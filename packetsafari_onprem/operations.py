@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import argparse
 import ast
 import copy
 import base64
@@ -3255,6 +3256,8 @@ def _restart_ironproxy_if_running(layout: RuntimeLayout) -> bool:
 def operate_intelligence_egress(args) -> dict[str, object]:
     layout = runtime_layout(args.runtime_root, args.container_runtime_root)
     action = str(getattr(args, "action", "") or "").strip()
+    if action == "sync-identity-hosts":
+        return sync_identity_egress(args)
     if action in {f"{verb}-{purpose}-{suffix}" for purpose in ("ai", "identity")
                   for verb, suffix in (("approve", "host"), ("remove", "host"), ("list", "hosts"))}:
         return _operate_endpoint_egress(args, layout, action.split("-")[1])
@@ -6110,6 +6113,8 @@ def snapshot_runtime(layout: RuntimeLayout) -> Path:
         if src.exists():
             shutil.copy2(src, snapshot_dir / f"{prefix}{suffix}")
             shutil.copy2(src, layout.backup_dir / f"{prefix}-{stamp}{suffix}")
+    from . import tls as tls_files  # certificate and key belong to the runtime.env that asks for them
+    tls_files.snapshot_files(layout, snapshot_dir)
     _write_json(
         snapshot_dir / "snapshot.json",
         {
@@ -6487,6 +6492,8 @@ def _restore_metadata_snapshot(layout: RuntimeLayout, snapshot_dir: Path) -> Non
         if src.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
+    from . import tls as tls_files  # after runtime.env: it decides whether TLS from files can start
+    tls_files.restore_files(layout, snapshot_dir)
 
 
 def validate_data_snapshot(layout: RuntimeLayout, snapshot_dir: Path) -> None:
@@ -7431,6 +7438,235 @@ def _go_airgapped_isolation_probe(layout: RuntimeLayout, runtime_env: dict[str, 
     return out
 
 
+IDP_PROXY_PROBE = r"""
+while [ "$#" -ge 4 ]; do
+  scheme=$1 host=$2 port=$3 path=$4; shift 4
+  if [ "$scheme" = https ]; then
+    out=$(printf 'GET %s HTTP/1.0\r\nHost: %s\r\nAccept: application/json, application/xml, text/xml\r\nUser-Agent: packetsafari-ops-doctor\r\n\r\n' "$path" "$host" \
+      | timeout 15 openssl s_client -brief -ign_eof -proxy "$PROXY_HOST:$PROXY_PORT" -connect "$host:$port" -servername "$host" 2>&1 | head -c 262144)
+  else
+    out=$( { exec 3<>"/dev/tcp/$PROXY_HOST/$PROXY_PORT" \
+      && printf 'GET http://%s:%s%s HTTP/1.0\r\nHost: %s\r\nUser-Agent: packetsafari-ops-doctor\r\n\r\n' "$host" "$port" "$path" "$host" >&3 \
+      && timeout 15 cat <&3; } 2>&1 | head -c 262144)
+  fi
+  printf '%s' "$out" | base64 | tr -d '\n'; printf '\n'
+done
+"""
+
+IDENTITY_SYNC_COMMAND = "packetsafari-ops egress sync-identity-hosts"
+
+
+def _identity_host_is_internal(host: str) -> bool:
+    host = host.strip().lower().rstrip(".")
+    return host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".svc.packetsafari.internal") or (
+        bool(host) and "." not in host and ":" not in host)
+
+
+def configured_identity_endpoint(runtime_env: dict[str, str]) -> tuple[str, str]:
+    """(protocol, URL) the application fetches first: the OIDC issuer or the SAML metadata URL; empty when SSO is off."""
+    def first(*keys: str) -> str:
+        return next((str(runtime_env[key]).strip() for key in keys if key in runtime_env), "")
+    if not _truthy(first("PACKETSAFARI_IDENTITY_SSO_ENABLED", "ENTERPRISE_SSO_ENABLED")):
+        return "", ""
+    protocol = first("PACKETSAFARI_IDENTITY_SSO_PROTOCOL", "ENTERPRISE_SSO_PROTOCOL").lower() or "oidc"
+    if protocol == "saml":
+        return "saml", first("ENTERPRISE_SSO_SAML_METADATA_URL", "PACKETSAFARI_IDENTITY_SAML_METADATA_URL")
+    return "oidc", first("ENTERPRISE_SSO_OIDC_ISSUER_URL", "PACKETSAFARI_IDENTITY_OIDC_ISSUER_URL")
+
+
+def _identity_target(url: str) -> dict[str, object]:
+    parts = urllib.parse.urlsplit(url.strip())
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
+    port = parts.port or (443 if scheme == "https" else 80)
+    netloc = f"[{host}]" if ":" in host else host
+    origin = f"{scheme}://{netloc}" + ("" if port == (443 if scheme == "https" else 80) else f":{port}")
+    return {"url": url, "scheme": scheme, "host": host, "port": port, "path": parts.path or "/", "origin": origin}
+
+
+def _identity_probe_urls(protocol: str, url: str) -> list[str]:
+    return [url.rstrip("/") + "/.well-known/openid-configuration"] if protocol == "oidc" else [url]
+
+
+def _proxy_probe(layout: RuntimeLayout, runtime_env: dict[str, str], urls: list[str]) -> list[dict[str, object]]:
+    """GET each URL through the egress proxy from the app container's network namespace, using bash and openssl from
+    the running egress-proxy image (the app image has no shell). Requests the proxy refused are matched to its own
+    audit lines (`rejected_by` names the transform that refused them)."""
+    proxy = urllib.parse.urlparse(str(runtime_env.get("PACKETSAFARI_EGRESS_PROXY_URL") or "http://egress-proxy:10000"))
+    targets = [_identity_target(url) for url in urls]
+    app = "packetsafari-app" if _runs_go_set(layout) else "packetsafari-backend"
+    started = int(time.time()) - 1
+    image = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}}", "packetsafari-egress-proxy"],
+                           check=True, capture_output=True, text=True, timeout=20).stdout.strip()
+    argv = [str(value) for target in targets for value in (target["scheme"], target["host"], target["port"], target["path"])]
+    result = subprocess.run(
+        # exec-ok: bash and openssl from the egress-proxy image in the app's network namespace
+        ["docker", "run", "--rm", "--network", f"container:{app}", "--entrypoint", "bash",
+         "--cap-drop", "ALL", "--read-only", "--security-opt", "no-new-privileges",
+         "-e", f"PROXY_HOST={proxy.hostname or 'egress-proxy'}", "-e", f"PROXY_PORT={proxy.port or 10000}",
+         image, "-c", IDP_PROXY_PROBE, "probe", *argv],
+        check=True, capture_output=True, text=True, timeout=30 + 20 * len(targets),
+    )
+    outputs = result.stdout.splitlines()
+    logs = subprocess.run(["docker", "logs", "--since", str(started), "packetsafari-egress-proxy"],
+                          check=False, capture_output=True, text=True, timeout=20)
+    refusals: dict[str, str] = {}
+    for line in (logs.stdout + "\n" + logs.stderr).splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        audit = entry.get("audit") if isinstance(entry, dict) else None
+        if isinstance(audit, dict) and entry.get("rejected_by"):
+            authority = str(audit.get("host") or "").lower()
+            if authority.startswith("["):
+                authority = authority[1:].split("]", 1)[0]
+            elif authority.count(":") == 1:
+                authority = authority.split(":", 1)[0]
+            refusals[authority] = str(entry["rejected_by"])
+    reports = []
+    for index, target in enumerate(targets):
+        raw = outputs[index] if index < len(outputs) else ""
+        try:
+            text = base64.b64decode(raw).decode("utf-8", "replace")
+        except ValueError:
+            text = ""
+        start = text.find("CONNECTION ESTABLISHED") if target["scheme"] == "https" else 0
+        status_at = text.find("HTTP/1.", start) if start >= 0 else -1
+        head, _, body = text[status_at:].replace("\r\n", "\n").partition("\n\n") if status_at >= 0 else ("", "", "")
+        status_line = head.split("\n", 1)[0]
+        status = int(status_line.split()[1]) if len(status_line.split()) > 1 and status_line.split()[1].isdigit() else 0
+        rule = refusals.get(str(target["host"]))
+        report: dict[str, object] = {"url": target["url"], "host": target["host"], "port": target["port"], "status": status}
+        if rule:
+            report.update(reachable=False, refusedBy=rule)
+        elif status:
+            report.update(reachable=True, body=body)
+        else:
+            detail = [line.strip() for line in text.splitlines() if line.strip() and "verify error" not in line]
+            report.update(reachable=False, error=(detail[-1] if detail else "no answer")[:200])
+        reports.append(report)
+    return reports
+
+
+def _discovered_identity_urls(body: object) -> list[str]:
+    try:
+        document = json.loads(str(body or ""))
+    except ValueError:
+        return []
+    if not isinstance(document, dict):
+        return []
+    return [str(document[key]).strip() for key in ("jwks_uri", "token_endpoint")
+            if isinstance(document.get(key), str) and str(document[key]).strip().lower().startswith(("https://", "http://"))]
+
+
+def _identity_registry_has(layout: RuntimeLayout, target: dict[str, object]) -> bool:
+    return any((str(entry.get("host") or "").lower(), int(entry.get("port") or 443), entry.get("scheme", "https"))
+               == (target["host"], target["port"], target["scheme"])
+               for entry in _load_endpoint_egress_registry(layout, "identity")["approved_hosts"])
+
+
+def _no_proxy_bypasses(runtime_env: dict[str, str]) -> list[str]:
+    """Entries of the operator's NO_PROXY override that are not compose-internal (loopback, single-label service or
+    container names, *.svc.packetsafari.internal): such entries would let the app reach a host around the proxy."""
+    value = str(runtime_env.get("PACKETSAFARI_EGRESS_NO_PROXY") or "")
+    return [item for item in (part.strip() for part in value.split(","))
+            if item and not _identity_host_is_internal(item.lstrip("."))
+            and not ("." + item.lstrip(".")).endswith(".svc.packetsafari.internal")]
+
+
+def sync_identity_egress(args, urls: list[str] | None = None, *, approved_by: str = "") -> dict[str, object]:
+    """Approve the configured IdP hosts for the egress proxy: the issuer or SAML metadata host from the SSO settings
+    (or `urls`), then, when the stack runs, the JWKS and token endpoint hosts named by the OIDC discovery document
+    fetched through the proxy. Idempotent: hosts already in the identity registry are left alone (no proxy restart)."""
+    layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+    runtime_env = _effective_required_env_values(layout) if layout.runtime_env_path.exists() else {}
+    protocol, configured = configured_identity_endpoint(runtime_env)
+    pending = [str(url) for url in urls] if urls is not None else ([configured] if configured else [])
+    protocol = protocol or "oidc"
+    approved: list[str] = []
+    kept: list[str] = []
+
+    def approve(url: str) -> None:
+        target = _identity_target(url)
+        if not target["host"] or _identity_host_is_internal(str(target["host"])):
+            return
+        if _identity_registry_has(layout, target):
+            kept.append(str(target["origin"]))
+            return
+        _operate_endpoint_egress(argparse.Namespace(
+            action="approve-identity-host", url=str(target["origin"]), organization_id="",
+            approved_by=approved_by or getattr(args, "approved_by", "") or getpass.getuser(),
+            notes=getattr(args, "notes", "") or "derived from the SSO settings",
+        ), layout, "identity")
+        approved.append(str(target["origin"]))
+
+    for url in pending:
+        approve(url)
+    discovery: dict[str, object] = {"status": "not_checked"}
+    if pending and protocol == "oidc":
+        for attempt in range(3):
+            try:
+                report = _proxy_probe(layout, runtime_env, _identity_probe_urls("oidc", pending[0]))[0]
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                discovery = {"status": "not_checked", "error": str(exc)[:200]}
+                break
+            if report.get("reachable") and 200 <= int(report.get("status") or 0) < 300:
+                derived = _discovered_identity_urls(report.get("body"))
+                for url in derived:
+                    approve(url)
+                discovery = {"status": "checked", "endpoints": derived}
+                break
+            discovery = {key: value for key, value in report.items() if key != "body"} | {"status": "unreachable"}
+            time.sleep(3)
+    return {"ok": True, "action": "sync-identity-hosts", "approved": approved, "alreadyApproved": kept,
+            "discovery": discovery, "changed": bool(approved)}
+
+
+def identity_egress_check(layout: RuntimeLayout, runtime_env: dict[str, str]) -> dict[str, object] | None:
+    """Doctor: the configured IdP answers through the egress proxy. Visible, never blocking (an IdP outage must not
+    stop an upgrade). A proxy refusal names the proxy transform that refused it and the host it refused."""
+    protocol, url = configured_identity_endpoint(runtime_env)
+    if not url:
+        return None
+    out: dict[str, object] = {"protocol": protocol, "url": url}
+    bypass = _no_proxy_bypasses(runtime_env)
+    if bypass:
+        return out | {"ok": False, "noProxyBypass": bypass,
+                      "message": "PACKETSAFARI_EGRESS_NO_PROXY lists non-internal entries that bypass the egress proxy: "
+                                 + ", ".join(bypass) + ". Keep only compose service names."}
+    target = _identity_target(url)
+    if _identity_host_is_internal(str(target["host"])):
+        return out | {"ok": True, "message": f"Identity endpoint {target['host']} is compose-internal; it is not proxied."}
+    try:
+        reports = _proxy_probe(layout, runtime_env, _identity_probe_urls(protocol, url))
+        discovered = (_discovered_identity_urls(reports[0].get("body")) if protocol == "oidc" and reports[0].get("reachable")
+                      and 200 <= int(reports[0].get("status") or 0) < 300 else [])
+        if discovered:
+            reports += _proxy_probe(layout, runtime_env, discovered)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return out | {"ok": False, "error": f"probe failed: {exc.__class__.__name__}: {str(exc)[:200]}",
+                      "message": "Could not probe the identity provider through the egress proxy."}
+    problems: list[str] = []
+    for index, report in enumerate(reports):
+        report.pop("body", None)
+        if report.get("refusedBy"):
+            approved = _identity_registry_has(layout, _identity_target(str(report["url"])))
+            problems.append(f"egress proxy rule '{report['refusedBy']}' refused {report['host']}:{report['port']}"
+                            + ("" if approved else f" (not in the identity allowlist; run `{IDENTITY_SYNC_COMMAND}`)"))
+        elif not report.get("reachable"):
+            problems.append(f"{report['url']}: {report.get('error')}")
+        elif index == 0 and not 200 <= int(report.get("status") or 0) < 300:
+            problems.append(f"{report['url']} answered HTTP {report.get('status')}")
+    out["targets"] = reports
+    if problems:
+        refused = [report for report in reports if report.get("refusedBy")]
+        if refused:
+            out["refusedBy"] = refused[0]["refusedBy"]
+        return out | {"ok": False, "message": "IdP not reachable through the proxy: " + "; ".join(problems)}
+    return out | {"ok": True, "message": f"IdP reachable through the proxy ({len(reports)} endpoint(s))."}
+
+
 def _ai_endpoint_probe(layout: RuntimeLayout) -> dict[str, object]:
     """Run the application's own provider connection test (same code as Admin → Test connection)."""
     probe = """
@@ -7701,6 +7937,10 @@ def doctor_deployment(args) -> dict:
         ai_probe = _ai_endpoint_probe(layout)
         # Reported as a warning: a model server that is down must not block an upgrade.
         add_check("ai_endpoint", True, **{**ai_probe, "warning": not bool(ai_probe.get("ok"))})
+    if profile == "onprem":
+        identity = identity_egress_check(layout, runtime_env)
+        if identity is not None:
+            add_check("idp_reachable_through_proxy", True, **{**identity, "warning": not bool(identity.get("ok"))})
 
     ok = all(bool(check.get("ok")) for check in checks)
     return {
