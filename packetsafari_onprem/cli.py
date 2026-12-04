@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -566,7 +567,7 @@ def _format_update_failure(exc: Exception) -> str:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     ui = Console(quiet=args.quiet)
@@ -840,6 +841,18 @@ def main(argv: list[str] | None = None) -> int:
         run_menu(runtime_root=args.runtime_root, container_runtime_root=args.container_runtime_root, api_base_url=args.api_base_url)
         return 0
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Operator-facing refusals and failures (RuntimeError) print one line, not a traceback; the message already says
+    what to do. PACKETSAFARI_OPS_TRACEBACK=1 shows the traceback for support."""
+    try:
+        return _main(argv)
+    except RuntimeError as exc:
+        if os.environ.get("PACKETSAFARI_OPS_TRACEBACK") == "1":
+            raise
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
