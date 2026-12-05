@@ -92,13 +92,20 @@ def claim_problems(layout, payload: dict, *, now: datetime | None = None) -> lis
     return problems
 
 
-def verify_quiet(token: Path, public_key: Path) -> tuple[bool, str]:
+def verify_quiet(token: Path, public_key: Path, *, layout=None) -> tuple[bool, str]:
     """license_verify.py without its payload dump on stdout (doctor --json and status stay clean); returns the
     script's own reason (expired, missing claim, bad signature) on failure."""
     ops = _ops()
+    from . import pqsig
+
     script = ops._script_path(ops.bundle_root(), "license_verify.py")
-    done = subprocess.run([sys.executable, str(script), "--token", str(token), "--public-key", str(public_key)],
-                          capture_output=True, text=True, check=False)
+    cmd = [sys.executable, str(script), "--token", str(token), "--public-key", str(public_key)]
+    if layout is not None and layout.license_slhdsa_public_key_path.is_file():
+        cmd.extend(["--slhdsa-public-key", str(layout.license_slhdsa_public_key_path)])
+    pqverify_bin = pqsig.find_pqverify(extra_dirs=ops._pqverify_search_dirs(layout))
+    if pqverify_bin is not None:
+        cmd.extend(["--pqverify", str(pqverify_bin)])
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if done.returncode == 0:
         return True, ""
     lines = [line.strip() for line in (done.stderr or done.stdout or "").splitlines() if line.strip()]
@@ -113,7 +120,7 @@ def status(layout) -> dict:
     token = layout.license_token_path
     if not token.exists():
         return {"installed": False, "message": "No licence installed. Install one with `packetsafari-ops license install <file>`."}
-    signature_ok, error = verify_quiet(token, layout.license_public_key_path)
+    signature_ok, error = verify_quiet(token, layout.license_public_key_path, layout=layout)
     payload = _read_payload(token)
     report = {"installed": True, "signatureValid": signature_ok, **claims_summary(payload)}
     if not signature_ok:
@@ -201,7 +208,7 @@ def install(layout, token_file: Path, args) -> dict:
         payload = _read_payload(token_file)
     except (ValueError, KeyError) as exc:
         raise RuntimeError(f"Not a PacketSafari licence token: {token_file} ({exc}); nothing changed.") from exc
-    verified, reason = verify_quiet(token_file, layout.license_public_key_path)
+    verified, reason = verify_quiet(token_file, layout.license_public_key_path, layout=layout)
     problems = claim_problems(layout, payload)
     if not verified:
         detail = "; ".join(problems) if problems else reason

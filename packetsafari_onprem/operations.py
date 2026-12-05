@@ -34,6 +34,7 @@ from pathlib import Path
 
 from . import __version__
 from .envfile import parse_env_file, quote_env_value, write_env_file
+from . import pqsig
 from . import storage as storage_contract
 from . import trust as trust_set
 
@@ -285,8 +286,20 @@ class RuntimeLayout:
         return self.state_dir / "license-public.pem"
 
     @property
+    def license_slhdsa_public_key_path(self) -> Path:
+        return self.state_dir / "license-slhdsa-public.pem"
+
+    @property
     def release_public_key_path(self) -> Path:
         return self.state_dir / "release-public.pem"
+
+    @property
+    def release_slhdsa_public_key_path(self) -> Path:
+        return self.state_dir / "release-slhdsa-public.pem"
+
+    @property
+    def pqverify_path(self) -> Path:
+        return self.bin_dir / "packetsafari-pqverify"
 
     @property
     def upgrade_lock_path(self) -> Path:
@@ -1300,6 +1313,41 @@ def _materialize_license_public_key(layout: RuntimeLayout, args, work_dir: Path,
     raise RuntimeError("No PacketSafari license public key found. Pass --license-public-key.")
 
 
+def _materialize_license_slhdsa_public_key(
+    layout: RuntimeLayout,
+    args,
+    work_dir: Path,
+    *,
+    bundle_dir: Path | None = None,
+    classical_public_key: Path | None = None,
+) -> Path | None:
+    explicit = str(getattr(args, "license_slhdsa_public_key", "") or "").strip()
+    if explicit:
+        return materialize_source(explicit, work_dir, "license SLH-DSA public key", args, default_name="license-slhdsa-public.pem")
+    configured = str(os.getenv("PACKETSAFARI_LICENSE_SLHDSA_PUBLIC_KEY") or "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file():
+            return candidate
+    bundled = bundle_dir / "license-slhdsa-public.pem" if bundle_dir is not None else None
+    if bundled is not None and bundled.exists() and bool(getattr(args, "allow_bundled_license_public_key", False)):
+        return bundled
+    if layout.license_slhdsa_public_key_path.is_file():
+        return layout.license_slhdsa_public_key_path
+    bundled_default = bundle_root() / "keys" / "license-slhdsa-public.pem"
+    if bundled_default.is_file():
+        return bundled_default
+    if classical_public_key is not None and classical_public_key.is_file():
+        try:
+            if pqsig.detect_public_key_algorithm(classical_public_key) == pqsig.ALG_ED25519:
+                ng_default = bundle_root() / "keys" / "ng-license-slhdsa-public.pem"
+                if ng_default.is_file():
+                    return ng_default
+        except ValueError:
+            pass
+    return None
+
+
 def _read_host_memory_bytes() -> int:
     meminfo = Path("/proc/meminfo")
     if meminfo.exists():
@@ -2048,6 +2096,23 @@ def _prompt_int(label: str, default: str) -> str:
             continue
 
 
+def _install_pqverify_binary(layout: RuntimeLayout, source: Path) -> None:
+    if not source.is_file():
+        return
+    layout.bin_dir.mkdir(parents=True, exist_ok=True)
+    target = layout.pqverify_path
+    try:
+        if source.resolve() == target.resolve():
+            target.chmod(0o755)
+            return
+    except FileNotFoundError:
+        pass
+    tmp = target.with_name(f".{target.name}.tmp")
+    shutil.copy2(source, tmp)
+    tmp.chmod(0o755)
+    os.replace(tmp, target)
+
+
 def sync_bundle(layout: RuntimeLayout) -> None:
     source = bundle_root()
     destination = layout.tooling_root
@@ -2072,6 +2137,10 @@ def sync_bundle(layout: RuntimeLayout) -> None:
             )
         else:
             shutil.copy2(child, target)
+    for candidate in (source / "bin" / "packetsafari-pqverify", source / "packetsafari-pqverify"):
+        if candidate.is_file():
+            _install_pqverify_binary(layout, candidate)
+            break
     install_wrapper(layout)
 
 
@@ -2345,18 +2414,30 @@ def render_logging_config(layout: RuntimeLayout, *, source_root: Path | None = N
     )
 
 
-def verify_license(token_path: Path, public_key_path: Path, *, source_root: Path | None = None) -> None:
+def verify_license(
+    token_path: Path,
+    public_key_path: Path,
+    *,
+    source_root: Path | None = None,
+    slhdsa_public_key_path: Path | None = None,
+    layout: RuntimeLayout | None = None,
+) -> None:
     root = source_root or bundle_root()
-    _run_script(
-        root,
-        "license_verify.py",
-        [
-            "--token",
-            str(token_path),
-            "--public-key",
-            str(public_key_path),
-        ],
-    )
+    script_args = [
+        "--token",
+        str(token_path),
+        "--public-key",
+        str(public_key_path),
+    ]
+    pq_key = slhdsa_public_key_path
+    if pq_key is None and layout is not None and layout.license_slhdsa_public_key_path.is_file():
+        pq_key = layout.license_slhdsa_public_key_path
+    if pq_key is not None and pq_key.is_file():
+        script_args.extend(["--slhdsa-public-key", str(pq_key)])
+    pqverify_bin = pqsig.find_pqverify(extra_dirs=_pqverify_search_dirs(layout) if layout is not None else (root / "bin", root))
+    if pqverify_bin is not None:
+        script_args.extend(["--pqverify", str(pqverify_bin)])
+    _run_script(root, "license_verify.py", script_args)
 
 
 def _b64url_decode(value: str) -> bytes:
@@ -2372,7 +2453,7 @@ def _license_payload(token_path: Path) -> dict:
 
 
 def verify_license_allows_release(layout: RuntimeLayout, manifest: dict) -> None:
-    verify_license(layout.license_token_path, layout.license_public_key_path)
+    verify_license(layout.license_token_path, layout.license_public_key_path, layout=layout)
     payload = _license_payload(layout.license_token_path)
     license_channel = str(payload.get("channel") or "").strip()
     manifest_channel = str(manifest.get("channel") or "").strip()
@@ -3449,6 +3530,14 @@ def operate_intelligence_egress(args) -> dict[str, object]:
     }
 
 
+def _pqverify_search_dirs(layout: RuntimeLayout | None, *, extra_dirs: tuple[Path, ...] = ()) -> tuple[Path, ...]:
+    dirs: list[Path] = list(extra_dirs)
+    if layout is not None:
+        dirs.extend([layout.bin_dir, layout.tooling_root / "bin", layout.tooling_root])
+    dirs.extend([bundle_root() / "bin", bundle_root()])
+    return tuple(dirs)
+
+
 def _release_public_key_candidates(layout: RuntimeLayout, explicit: str | None = None) -> list[Path]:
     candidates: list[Path] = []
     if explicit:
@@ -3466,12 +3555,112 @@ def _release_public_key_candidates(layout: RuntimeLayout, explicit: str | None =
     return candidates
 
 
-def verify_release_signature(layout: RuntimeLayout, payload: Path, signature: Path, explicit: str | None = None) -> Path:
+def _release_slhdsa_public_key_candidates(layout: RuntimeLayout, explicit: str | None = None) -> list[Path]:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    configured = str(os.getenv("PACKETSAFARI_RELEASE_SLHDSA_PUBLIC_KEY") or "").strip()
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    candidates.extend(
+        [
+            layout.release_slhdsa_public_key_path,
+            layout.secrets_dir / "release-slhdsa-public.pem",
+            bundle_root() / "keys" / "release-slhdsa-public.pem",
+            bundle_root() / "keys" / "ng-release-slhdsa-public.pem",
+        ]
+    )
+    return candidates
+
+
+def _resolve_release_slhdsa_public_key(layout: RuntimeLayout, explicit: str | None = None) -> Path | None:
+    for candidate in _release_slhdsa_public_key_candidates(layout, explicit):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _remember_verified_slhdsa_key(layout: RuntimeLayout, key: Path) -> None:
+    try:
+        target = layout.tmp_dir / "verified-release-slhdsa-key.pem"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(key, target)
+    except OSError:
+        pass
+
+
+def _requires_release_slhdsa(
+    layout: RuntimeLayout,
+    verified_classical_key: Path,
+    slhdsa_signature: Path | None,
+    explicit_slhdsa_key: str | None,
+) -> bool:
+    if slhdsa_signature is not None and slhdsa_signature.is_file():
+        return True
+    if explicit_slhdsa_key or str(os.getenv("PACKETSAFARI_RELEASE_SLHDSA_PUBLIC_KEY") or "").strip():
+        return True
+    if layout.release_slhdsa_public_key_path.is_file():
+        return True
+    if (bundle_root() / "keys" / "release-slhdsa-public.pem").is_file():
+        return True
+    if trust_set.active_slhdsa_keys(layout.state_dir):
+        return True
+    try:
+        if pqsig.detect_public_key_algorithm(verified_classical_key) == pqsig.ALG_ED25519:
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _verify_release_slhdsa_signature(
+    layout: RuntimeLayout,
+    payload: Path,
+    signature: Path,
+    context: str,
+    *,
+    explicit: str | None = None,
+    extra_pqverify_dirs: tuple[Path, ...] = (),
+) -> Path:
+    explicit_path = Path(explicit).expanduser() if explicit else None
+    keys = trust_set.keys_for_verification(layout.state_dir, explicit_path, algorithm=pqsig.ALG_SLHDSA)
+    search_dirs = _pqverify_search_dirs(layout, extra_dirs=extra_pqverify_dirs)
+    if keys is None or not keys:
+        key = _resolve_release_slhdsa_public_key(layout, explicit)
+        if key is None:
+            candidates = ", ".join(str(path) for path in _release_slhdsa_public_key_candidates(layout, explicit))
+            raise RuntimeError(f"No PacketSafari SLH-DSA-SHA2-256s release public key found. Checked: {candidates}")
+        pqsig.verify_slhdsa_file(key, payload, signature, context, extra_dirs=search_dirs)
+        _remember_verified_slhdsa_key(layout, key)
+        return key
+    last: Exception | None = None
+    for key in keys:
+        try:
+            pqsig.verify_slhdsa_file(key, payload, signature, context, extra_dirs=search_dirs)
+            return key
+        except (subprocess.CalledProcessError, RuntimeError) as exc:
+            last = exc
+    assert last is not None
+    raise last
+
+
+def verify_release_signature(
+    layout: RuntimeLayout,
+    payload: Path,
+    signature: Path,
+    explicit: str | None = None,
+    *,
+    context: str | None = None,
+    slhdsa_signature: Path | None = None,
+    slhdsa_public_key: str | None = None,
+    extra_pqverify_dirs: tuple[Path, ...] = (),
+) -> Path:
     """Check a release signature. With a trust set (ng host) only its active keys count and an explicit key must be
     in it; without one (legacy, SaaS) the old single-key lookup applies. Returns the key that verified. Raises
     CalledProcessError when no key verifies (callers keep their own messages)."""
     explicit_path = Path(explicit).expanduser() if explicit else None
-    keys = trust_set.keys_for_verification(layout.state_dir, explicit_path)
+    keys = trust_set.keys_for_verification(layout.state_dir, explicit_path, algorithm="classical")
+    verified_key: Path | None = None
     if keys is None:
         key = _resolve_release_public_key(layout, explicit)
         if key is None:
@@ -3479,16 +3668,38 @@ def verify_release_signature(layout: RuntimeLayout, payload: Path, signature: Pa
             raise RuntimeError(f"No PacketSafari release public key found. Checked: {candidates}")
         verify_detached_signature(key, payload, signature)
         _remember_verified_key(layout, key)
-        return key
-    last: Exception | None = None
-    for key in keys:
-        try:
-            verify_detached_signature(key, payload, signature)
-            return key
-        except subprocess.CalledProcessError as exc:
-            last = exc
-    assert last is not None
-    raise last
+        verified_key = key
+    else:
+        last: Exception | None = None
+        for key in keys:
+            try:
+                verify_detached_signature(key, payload, signature)
+                verified_key = key
+                break
+            except subprocess.CalledProcessError as exc:
+                last = exc
+        if verified_key is None:
+            assert last is not None
+            raise last
+    pq_sig = slhdsa_signature
+    if pq_sig is None:
+        sibling = pqsig.slhdsa_sig_path(payload)
+        if sibling.is_file():
+            pq_sig = sibling
+    if _requires_release_slhdsa(layout, verified_key, pq_sig, slhdsa_public_key):
+        if pq_sig is None or not pq_sig.is_file():
+            raise RuntimeError(
+                f"Missing required SLH-DSA-SHA2-256s signature ({payload.name}{pqsig.SLHDSA_SUFFIX})."
+            )
+        _verify_release_slhdsa_signature(
+            layout,
+            payload,
+            pq_sig,
+            context or pqsig.CONTEXT_RELEASE,
+            explicit=slhdsa_public_key,
+            extra_pqverify_dirs=extra_pqverify_dirs,
+        )
+    return verified_key
 
 
 def _remember_verified_key(layout: RuntimeLayout, key: Path) -> None:
@@ -3509,21 +3720,21 @@ def _resolve_release_public_key(layout: RuntimeLayout, explicit: str | None = No
 
 
 def verify_detached_signature(public_key: Path, payload_path: Path, signature_path: Path) -> None:
-    subprocess.run(
-        [
-            "openssl",
-            "dgst",
-            "-sha256",
-            "-verify",
-            str(public_key),
-            "-signature",
-            str(signature_path),
-            str(payload_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    pqsig.verify_classical_file(public_key, payload_path, signature_path)
+
+
+def _manifest_slhdsa_signature_source(manifest_source: str, args=None) -> str | None:
+    explicit = str(getattr(args, "manifest_slhdsa_signature", "") or "").strip()
+    if explicit:
+        return explicit
+    source = str(manifest_source or "").strip()
+    parsed = urllib.parse.urlsplit(source)
+    if parsed.scheme in {"http", "https"} and parsed.query:
+        return None
+    if parsed.scheme in {"http", "https", "s3"}:
+        return urllib.parse.urlunsplit(parsed._replace(path=f"{parsed.path}{pqsig.SLHDSA_SUFFIX}"))
+    candidate = Path(f"{Path(source).expanduser()}{pqsig.SLHDSA_SUFFIX}")
+    return str(candidate) if candidate.is_file() else None
 
 
 def _manifest_signature_source(manifest_source: str, args=None) -> str:
@@ -3567,8 +3778,30 @@ def materialize_verified_release_manifest(
         default_name="release-manifest.json.sig",
         max_bytes=64 * 1024,
     )
+    slhdsa_sig_path: Path | None = None
+    slhdsa_sig_source = _manifest_slhdsa_signature_source(manifest_source, args)
+    if slhdsa_sig_source:
+        try:
+            slhdsa_sig_path = materialize_source(
+                slhdsa_sig_source,
+                downloads,
+                "release manifest SLH-DSA signature",
+                args,
+                default_name="release-manifest.json.slhdsa.sig",
+                max_bytes=128 * 1024,
+            )
+        except Exception:
+            if str(getattr(args, "manifest_slhdsa_signature", "") or "").strip():
+                raise
+            slhdsa_sig_path = None
     try:
-        verify_release_signature(layout, manifest_path, signature_path)
+        verify_release_signature(
+            layout,
+            manifest_path,
+            signature_path,
+            context=pqsig.CONTEXT_MANIFEST,
+            slhdsa_signature=slhdsa_sig_path,
+        )
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         raise RuntimeError("PacketSafari release manifest signature verification failed.") from exc
 
@@ -3576,12 +3809,20 @@ def materialize_verified_release_manifest(
         retained_signature = Path(str(manifest_path) + '.sig')
         if signature_path.resolve() != retained_signature.resolve():
             shutil.copy2(signature_path, retained_signature)
+        if slhdsa_sig_path is not None and slhdsa_sig_path.is_file():
+            retained_slhdsa = Path(str(manifest_path) + pqsig.SLHDSA_SUFFIX)
+            if slhdsa_sig_path.resolve() != retained_slhdsa.resolve():
+                shutil.copy2(slhdsa_sig_path, retained_slhdsa)
         return manifest_path
     destination.parent.mkdir(parents=True, exist_ok=True)
     if manifest_path.resolve() != destination.resolve():
         shutil.copy2(manifest_path, destination)
     if signature_path.resolve() != Path(str(destination) + '.sig').resolve():
         shutil.copy2(signature_path, str(destination) + '.sig')
+    if slhdsa_sig_path is not None and slhdsa_sig_path.is_file():
+        target_slhdsa = Path(str(destination) + pqsig.SLHDSA_SUFFIX)
+        if slhdsa_sig_path.resolve() != target_slhdsa.resolve():
+            shutil.copy2(slhdsa_sig_path, target_slhdsa)
     return destination
 
 
@@ -3618,12 +3859,74 @@ def _safe_extract_content_pack(archive_path: Path, destination: Path) -> Path:
     return candidates[0]
 
 
-def _verify_content_pack(pack_dir: Path, public_key: Path) -> dict:
+def _verify_content_pack(
+    pack_dir: Path,
+    public_key: Path,
+    *,
+    layout: RuntimeLayout | None = None,
+    slhdsa_public_key: Path | None = None,
+    require_pq: bool = False,
+) -> dict:
     manifest_path = pack_dir / "content-manifest.json"
     signature_path = pack_dir / "content-manifest.json.sig"
+    slhdsa_signature_path = pqsig.slhdsa_sig_path(manifest_path)
     if manifest_path.stat().st_size > MIB:
         raise RuntimeError("Security-content manifest exceeds 1 MiB.")
-    verify_detached_signature(public_key, manifest_path, signature_path)
+    if layout is not None and trust_set.load(layout.state_dir) is not None:
+        verify_release_signature(
+            layout,
+            manifest_path,
+            signature_path,
+            explicit=str(public_key) if public_key else None,
+            context=pqsig.CONTEXT_CONTENT,
+            slhdsa_signature=slhdsa_signature_path if slhdsa_signature_path.is_file() else None,
+            slhdsa_public_key=str(slhdsa_public_key) if slhdsa_public_key else None,
+        )
+    else:
+        verify_detached_signature(public_key, manifest_path, signature_path)
+        needs_pq = bool(
+            require_pq
+            or slhdsa_signature_path.is_file()
+            or slhdsa_public_key is not None
+            or (layout is not None and _requires_release_slhdsa(layout, public_key, slhdsa_signature_path if slhdsa_signature_path.is_file() else None, str(slhdsa_public_key) if slhdsa_public_key else None))
+        )
+        if not needs_pq:
+            try:
+                needs_pq = pqsig.detect_public_key_algorithm(public_key) == pqsig.ALG_ED25519
+            except (OSError, ValueError):
+                needs_pq = False
+        if needs_pq:
+            if not slhdsa_signature_path.is_file():
+                raise RuntimeError("Security-content pack is missing required content-manifest.json.slhdsa.sig.")
+            if layout is not None:
+                _verify_release_slhdsa_signature(
+                    layout,
+                    manifest_path,
+                    slhdsa_signature_path,
+                    pqsig.CONTEXT_CONTENT,
+                    explicit=str(slhdsa_public_key) if slhdsa_public_key else None,
+                )
+            else:
+                pq_key = slhdsa_public_key
+                if pq_key is None:
+                    for candidate in (
+                        public_key.with_name("release-slhdsa-public.pem"),
+                        public_key.with_name("ng-release-slhdsa-public.pem"),
+                        bundle_root() / "keys" / "release-slhdsa-public.pem",
+                        bundle_root() / "keys" / "ng-release-slhdsa-public.pem",
+                    ):
+                        if candidate.is_file():
+                            pq_key = candidate
+                            break
+                if pq_key is None:
+                    raise RuntimeError("No PacketSafari SLH-DSA-SHA2-256s public key found for security-content verification.")
+                pqsig.verify_slhdsa_file(
+                    pq_key,
+                    manifest_path,
+                    slhdsa_signature_path,
+                    pqsig.CONTEXT_CONTENT,
+                    extra_dirs=_pqverify_search_dirs(None),
+                )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema_version") != "packetsafari-security-content-v1":
         raise RuntimeError("Unsupported security-content manifest schema.")
@@ -3692,12 +3995,17 @@ def operate_security_content(args) -> dict:
         return _content_backend_command(layout, ["status"])
     if action == "rollback":
         return _content_backend_command(layout, ["rollback"])
-    source = str(getattr(args, "pack", "") or "").strip()
+    source = str(getattr(args, "pack", "") or getattr(args, "pack_path", "") or "").strip()
     if not source:
-        raise RuntimeError("content check/apply/import requires --pack with a local path or authenticated URL.")
+        raise RuntimeError("content check/apply/import requires --pack or a pack path with a local path or authenticated URL.")
     public_key = _resolve_release_public_key(layout, getattr(args, "public_key", None))
     if public_key is None:
+        trusted_classical = trust_set.active_classical_keys(layout.state_dir)
+        public_key = trusted_classical[0] if trusted_classical else None
+    if public_key is None:
         raise RuntimeError("No PacketSafari release public key is installed. Pass --public-key.")
+    slhdsa_public_key_arg = str(getattr(args, "slhdsa_public_key", "") or "").strip()
+    slhdsa_public_key = Path(slhdsa_public_key_arg).expanduser() if slhdsa_public_key_arg else None
     with tempfile.TemporaryDirectory(prefix="packetsafari-content-") as tmp:
         work = Path(tmp)
         archive = materialize_source(
@@ -3709,7 +4017,12 @@ def operate_security_content(args) -> dict:
             max_bytes=GIB + MIB,
         )
         pack_dir = _safe_extract_content_pack(archive, work / "extracted")
-        verified = _verify_content_pack(pack_dir, public_key)
+        verified = _verify_content_pack(
+            pack_dir,
+            public_key,
+            layout=layout,
+            slhdsa_public_key=slhdsa_public_key,
+        )
         if action == "check":
             return verified
         if _runs_go_set(layout):
@@ -4758,7 +5071,7 @@ def write_runtime_env(
     if connectivity_policy not in CONNECTIVITY_POLICIES:
         raise RuntimeError(f"Unsupported connectivity policy: {connectivity_policy}")
     if connectivity_policy == "airgapped" and layout.license_token_path.exists():
-        verify_license(layout.license_token_path, layout.license_public_key_path)
+        verify_license(layout.license_token_path, layout.license_public_key_path, layout=layout)
         claims = _license_payload(layout.license_token_path)
         if claims.get("schema_version") == 4 and claims.get("edition") != "onprem_airgapped":
             raise RuntimeError("This product license does not include the Air-Gapped edition.")
@@ -4966,6 +5279,8 @@ def _download_update_manifest(args, layout: RuntimeLayout) -> Path:
         if not Path(source).is_file() or not Path(source + '.sig').is_file():
             raise RuntimeError('Pending deployment has no retained connected signature; resume with the original signed manifest/bundle using upgrade')
         args.manifest_signature = source + '.sig'
+        if Path(source + pqsig.SLHDSA_SUFFIX).is_file():
+            args.manifest_slhdsa_signature = source + pqsig.SLHDSA_SUFFIX
         args.manifest_url = source
         print('Resuming saved release; channel discovery is deferred until this transaction finishes.', file=sys.stderr)
     else:
@@ -5462,6 +5777,7 @@ def install_release(args) -> dict:
     host_requirements = warn_if_host_below_requirements(layout)
     with upgrade_lock(layout):
         (layout.tmp_dir / "verified-release-key.pem").unlink(missing_ok=True)
+        (layout.tmp_dir / "verified-release-slhdsa-key.pem").unlink(missing_ok=True)
         early_data_root_preflight(args)
         staging_space_preflight(layout, args, purpose="install")
         sync_bundle(layout)
@@ -5479,20 +5795,46 @@ def install_release(args) -> dict:
             download_dir = layout.tmp_dir / "downloads"
             license_path = materialize_source(args.license, download_dir, "license token", args, default_name="license-token.json")
             public_key_path = _materialize_license_public_key(layout, args, download_dir)
-            verify_license(license_path, public_key_path)
+            license_slhdsa_key = _materialize_license_slhdsa_public_key(
+                layout,
+                args,
+                download_dir,
+                classical_public_key=public_key_path,
+            )
+            verify_license(
+                license_path,
+                public_key_path,
+                slhdsa_public_key_path=license_slhdsa_key,
+                layout=layout,
+            )
             shutil.copy2(license_path, layout.license_token_path)
             shutil.copy2(public_key_path, layout.license_public_key_path)
+            if license_slhdsa_key is not None and license_slhdsa_key.is_file():
+                shutil.copy2(license_slhdsa_key, layout.license_slhdsa_public_key_path)
 
         release_public_key_path = bundle_root() / "keys" / "release-public.pem"
         if release_public_key_path.exists() and not layout.release_public_key_path.exists():
             shutil.copy2(release_public_key_path, layout.release_public_key_path)
+        release_slhdsa_key_path = bundle_root() / "keys" / "release-slhdsa-public.pem"
+        verified_slhdsa_key_path = layout.tmp_dir / "verified-release-slhdsa-key.pem"
+        if verified_slhdsa_key_path.is_file() and not layout.release_slhdsa_public_key_path.exists():
+            shutil.copy2(verified_slhdsa_key_path, layout.release_slhdsa_public_key_path)
+        elif release_slhdsa_key_path.is_file() and not layout.release_slhdsa_public_key_path.exists():
+            shutil.copy2(release_slhdsa_key_path, layout.release_slhdsa_public_key_path)
 
         install_manifest = _read_json(layout.release_manifest_path, {})
         validate_manifest_format(install_manifest)
         write_release_line_marker(layout, install_manifest)
         if manifest_release_line(install_manifest) == "ng":
             record_version_floor(layout, str(install_manifest.get("version") or ""))
-            trust_set.ensure_seeded(layout.state_dir, layout.tmp_dir / "verified-release-key.pem", source="first install")
+            trust_set.ensure_seeded(
+                layout.state_dir,
+                layout.tmp_dir / "verified-release-key.pem",
+                source="first install",
+                slhdsa_public_key=verified_slhdsa_key_path if verified_slhdsa_key_path.is_file() else (
+                    layout.release_slhdsa_public_key_path if layout.release_slhdsa_public_key_path.is_file() else None
+                ),
+            )
         storage = prepare_install_storage(layout, args)
         logging_values = resolve_logging_values(args)
         write_runtime_env(
@@ -6726,7 +7068,7 @@ def verify_bundle_checksums(bundle_dir: Path) -> None:
     actual_files = {
         str(path.relative_to(bundle_dir))
         for path in bundle_dir.rglob("*")
-        if path.is_file() and path.name not in {"checksums.txt", "checksums.txt.sig"}
+        if path.is_file() and path.name not in {"checksums.txt", "checksums.txt.sig", "checksums.txt.slhdsa.sig"}
     }
     missing = sorted(set(expected) - actual_files)
     unlisted = sorted(actual_files - set(expected))
@@ -6740,24 +7082,53 @@ def verify_bundle_checksums(bundle_dir: Path) -> None:
             raise RuntimeError(f"Checksum mismatch for {rel}: expected {expected_digest}, got {actual}")
 
 
-def verify_bundle_archive_signature(layout: RuntimeLayout, archive: Path, bundle_source: str, work_dir: Path, args, *, public_key: str | None) -> bool:
+def verify_bundle_archive_signature(
+    layout: RuntimeLayout,
+    archive: Path,
+    bundle_source: str,
+    work_dir: Path,
+    args,
+    *,
+    public_key: str | None,
+    slhdsa_public_key: str | None = None,
+) -> bool:
     """Release round 1: check the outer signature (<bundle>.sig) over the whole archive before anything is extracted.
 
     Found next to a local bundle (or its reassembled parts) or at <bundle URL>.sig. An ng host refuses a bundle
     without it; a legacy host keeps the old order (extract, then the inner checksums.txt.sig) with a warning."""
     signature: Path | None = None
+    slhdsa_signature: Path | None = None
     if _is_url(bundle_source):
         try:
             signature = materialize_source(bundle_source + ".sig", work_dir / "downloads", "offline bundle signature", args,
                                            default_name=archive.name + ".sig", max_bytes=MIB)
         except Exception:
             signature = None
+        try:
+            slhdsa_signature = materialize_source(
+                bundle_source + pqsig.SLHDSA_SUFFIX,
+                work_dir / "downloads",
+                "offline bundle SLH-DSA signature",
+                args,
+                default_name=archive.name + pqsig.SLHDSA_SUFFIX,
+                max_bytes=MIB,
+            )
+        except Exception:
+            slhdsa_signature = None
     else:
         source_path = Path(bundle_source).expanduser()
         for candidate in (source_path.with_name(archive.name + ".sig"), source_path.with_name(source_path.name + ".sig"),
                           archive.with_name(archive.name + ".sig")):
             if candidate.is_file():
                 signature = candidate
+                break
+        for candidate in (
+            source_path.with_name(archive.name + pqsig.SLHDSA_SUFFIX),
+            source_path.with_name(source_path.name + pqsig.SLHDSA_SUFFIX),
+            archive.with_name(archive.name + pqsig.SLHDSA_SUFFIX),
+        ):
+            if candidate.is_file():
+                slhdsa_signature = candidate
                 break
     if signature is None:
         if bool(getattr(args, "allow_unsigned_bundle", False)):
@@ -6768,22 +7139,46 @@ def verify_bundle_archive_signature(layout: RuntimeLayout, archive: Path, bundle
               file=sys.stderr, flush=True)
         return False
     try:
-        verify_release_signature(layout, archive, signature, public_key)
+        verify_release_signature(
+            layout,
+            archive,
+            signature,
+            public_key,
+            context=pqsig.CONTEXT_RELEASE,
+            slhdsa_signature=slhdsa_signature,
+            slhdsa_public_key=slhdsa_public_key,
+        )
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"Bundle signature check failed for {archive.name}; nothing was extracted.") from exc
     return True
 
 
-def verify_bundle_signature(layout: RuntimeLayout, bundle_dir: Path, *, public_key: str | None, allow_unsigned: bool) -> None:
+def verify_bundle_signature(
+    layout: RuntimeLayout,
+    bundle_dir: Path,
+    *,
+    public_key: str | None,
+    allow_unsigned: bool,
+    slhdsa_public_key: str | None = None,
+) -> None:
     checksums = bundle_dir / "checksums.txt"
     signature = bundle_dir / "checksums.txt.sig"
+    slhdsa_signature = bundle_dir / "checksums.txt.slhdsa.sig"
     if not signature.exists():
         if allow_unsigned:
             return
         raise RuntimeError("Offline bundle is missing checksums.txt.sig. Refusing unsigned bundle.")
     if allow_unsigned and trust_set.load(layout.state_dir) is None and _resolve_release_public_key(layout, public_key) is None:
         return
-    verify_release_signature(layout, checksums, signature, public_key)
+    verify_release_signature(
+        layout,
+        checksums,
+        signature,
+        public_key,
+        context=pqsig.CONTEXT_RELEASE,
+        slhdsa_signature=slhdsa_signature if slhdsa_signature.is_file() else None,
+        slhdsa_public_key=slhdsa_public_key,
+    )
 
 
 def _bundle_parts(path: Path) -> list[Path]:
@@ -6905,10 +7300,20 @@ def prepare_offline_bundle(
                 args,
                 default_name="release-public.pem",
             )
+        release_slhdsa_public_key = None
+        if str(getattr(args, "bundle_slhdsa_public_key", "") or "").strip():
+            release_slhdsa_public_key = materialize_source(
+                args.bundle_slhdsa_public_key,
+                work_dir / "downloads",
+                "offline bundle SLH-DSA public key",
+                args,
+                default_name="release-slhdsa-public.pem",
+            )
         archive = _materialize_bundle(bundle_path, work_dir)
         verify_bundle_archive_signature(
             layout, archive, bundle_source, work_dir, args,
             public_key=str(release_public_key) if release_public_key else None,
+            slhdsa_public_key=str(release_slhdsa_public_key) if release_slhdsa_public_key else None,
         )
         bundle_dir = _extract_bundle(archive, work_dir)
         verify_bundle_signature(
@@ -6916,8 +7321,13 @@ def prepare_offline_bundle(
             bundle_dir,
             public_key=str(release_public_key) if release_public_key else None,
             allow_unsigned=bool(getattr(args, "allow_unsigned_bundle", False)),
+            slhdsa_public_key=str(release_slhdsa_public_key) if release_slhdsa_public_key else None,
         )
         verify_bundle_checksums(bundle_dir)
+        for bundled_pqverify in (bundle_dir / "bin" / "packetsafari-pqverify", bundle_dir / "packetsafari-pqverify"):
+            if bundled_pqverify.is_file():
+                _install_pqverify_binary(layout, bundled_pqverify)
+                break
 
         manifest = _read_json(bundle_dir / "release-manifest.json", {})
         validate_manifest_profile(manifest, expected_profile=deployment_profile(args))
@@ -7003,16 +7413,38 @@ def prepare_offline_bundle(
                 if not license_path.exists():
                     raise RuntimeError("Install bundle is missing license-token.json. Pass --license or rebuild the bundle with a license token.")
             license_public_key = _materialize_license_public_key(layout, args, work_dir / "downloads", bundle_dir=bundle_dir)
-            verify_license(license_path, license_public_key)
+            license_slhdsa_key = _materialize_license_slhdsa_public_key(
+                layout,
+                args,
+                work_dir / "downloads",
+                bundle_dir=bundle_dir,
+                classical_public_key=license_public_key,
+            )
+            verify_license(
+                license_path,
+                license_public_key,
+                slhdsa_public_key_path=license_slhdsa_key,
+                layout=layout,
+            )
             shutil.copy2(license_path, layout.license_token_path)
             shutil.copy2(license_public_key, layout.license_public_key_path)
+            if license_slhdsa_key is not None and license_slhdsa_key.is_file():
+                shutil.copy2(license_slhdsa_key, layout.license_slhdsa_public_key_path)
             if release_public_key is not None:
                 shutil.copy2(release_public_key, layout.release_public_key_path)
             bundled_release_public_key = bundle_dir / "release-public.pem"
             if release_public_key is None and bundled_release_public_key.exists() and not layout.release_public_key_path.exists():
                 shutil.copy2(bundled_release_public_key, layout.release_public_key_path)
-        elif release_public_key is not None:
-            shutil.copy2(release_public_key, layout.release_public_key_path)
+            if release_slhdsa_public_key is not None:
+                shutil.copy2(release_slhdsa_public_key, layout.release_slhdsa_public_key_path)
+            bundled_release_slhdsa_key = bundle_dir / "release-slhdsa-public.pem"
+            if release_slhdsa_public_key is None and bundled_release_slhdsa_key.exists() and not layout.release_slhdsa_public_key_path.exists():
+                shutil.copy2(bundled_release_slhdsa_key, layout.release_slhdsa_public_key_path)
+        else:
+            if release_public_key is not None:
+                shutil.copy2(release_public_key, layout.release_public_key_path)
+            if release_slhdsa_public_key is not None:
+                shutil.copy2(release_slhdsa_public_key, layout.release_slhdsa_public_key_path)
 
         return target
 
@@ -7029,6 +7461,9 @@ def prepare_connected_manifest(layout: RuntimeLayout, manifest_arg: str, args=No
     signature_path = Path(str(manifest_path) + '.sig')
     if signature_path.is_file() and signature_path.resolve() != Path(str(target) + '.sig').resolve():
         shutil.copy2(signature_path, str(target) + '.sig')
+    slhdsa_sig_path = Path(str(manifest_path) + pqsig.SLHDSA_SUFFIX)
+    if slhdsa_sig_path.is_file() and slhdsa_sig_path.resolve() != Path(str(target) + pqsig.SLHDSA_SUFFIX).resolve():
+        shutil.copy2(slhdsa_sig_path, str(target) + pqsig.SLHDSA_SUFFIX)
     return target
 
 
@@ -7885,8 +8320,16 @@ def doctor_deployment(args) -> dict:
         if host_release_line(layout) == "ng":
             trust_report = trust_set.describe(layout.state_dir)
             active = [k for k in trust_report.get("keys", []) if k.get("active")]
-            add_check("release_trust", bool(active), activeKeys=len(active), revokedKeys=len(trust_report.get("revoked", [])),
-                      **({} if active else {"error": "no active release key in the trust set"}))
+            active_pq = [k for k in active if k.get("algorithm") == pqsig.ALG_SLHDSA]
+            add_check(
+                "release_trust",
+                bool(active),
+                activeKeys=len(active),
+                activePqKeys=len(active_pq),
+                revokedKeys=len(trust_report.get("revoked", [])),
+                pqVerifierPresent=pqsig.find_pqverify(extra_dirs=_pqverify_search_dirs(layout)) is not None,
+                **({} if active else {"error": "no active release key in the trust set"}),
+            )
 
     try:
         validate_manifest_profile(manifest, expected_profile=profile)

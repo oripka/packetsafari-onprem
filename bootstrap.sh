@@ -58,9 +58,71 @@ require_cmd() {
 
 # Release public key of this release, pinned at build time (scripts/build_local_release.py replaces the placeholder).
 RELEASE_PUBLIC_KEY_PEM='@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@'
+RELEASE_SLHDSA_PUBLIC_KEY_PEM='@@PACKETSAFARI_RELEASE_SLHDSA_PUBLIC_KEY@@'
+PQVERIFY_BIN=""
+
+verify_classical_manifest() {
+  local key="$1" signature="$2" manifest="$3"
+  if openssl dgst -sha256 -verify "$key" -signature "$signature" "$manifest" >/dev/null 2>&1; then
+    return 0
+  fi
+  if openssl pkeyutl -verify -rawin -pubin -inkey "$key" -sigfile "$signature" -in "$manifest" >/dev/null 2>&1; then
+    return 0
+  fi
+  local hdr="${TMP_DIR}/bootstrap-manifest.hdr"
+  python3 - "$manifest" "$hdr" <<'PY' >/dev/null 2>&1 || return 1
+import hashlib, struct, sys
+data = open(sys.argv[1], "rb").read()
+header = b"packetsafari-sig\x01\x01" + struct.pack(">Q", len(data)) + hashlib.sha512(data).digest()
+open(sys.argv[2], "wb").write(header)
+PY
+  openssl pkeyutl -verify -rawin -pubin -inkey "$key" -sigfile "$signature" -in "$hdr" >/dev/null 2>&1
+}
+
+resolve_pqverify() {
+  local manifest="$1"
+  local candidate=""
+  if [ -n "${PACKETSAFARI_PQVERIFY_BIN:-}" ] && [ -x "${PACKETSAFARI_PQVERIFY_BIN}" ]; then
+    candidate="${PACKETSAFARI_PQVERIFY_BIN}"
+  elif [ -x "${SCRIPT_DIR}/packetsafari-pqverify" ]; then
+    candidate="${SCRIPT_DIR}/packetsafari-pqverify"
+  elif [ -x "${SCRIPT_DIR}/bin/packetsafari-pqverify" ]; then
+    candidate="${SCRIPT_DIR}/bin/packetsafari-pqverify"
+  elif [ -x "/opt/packetsafari/bin/packetsafari-pqverify" ]; then
+    candidate="/opt/packetsafari/bin/packetsafari-pqverify"
+  elif command -v packetsafari-pqverify >/dev/null 2>&1; then
+    candidate="$(command -v packetsafari-pqverify)"
+  elif fetch "packetsafari-pqverify" "${TMP_DIR}/packetsafari-pqverify" 2>/dev/null; then
+    chmod 0755 "${TMP_DIR}/packetsafari-pqverify"
+    candidate="${TMP_DIR}/packetsafari-pqverify"
+  fi
+  if [ -z "$candidate" ] || [ ! -x "$candidate" ]; then
+    return 1
+  fi
+  local expected_pq_sha
+  expected_pq_sha="$(python3 - <<'PY' "$manifest"
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+print(((data.get("files") or {}).get("packetsafari-pqverify") or {}).get("sha256", ""))
+PY
+)"
+  if [ -n "$expected_pq_sha" ]; then
+    local actual_pq_sha
+    actual_pq_sha="$(sha256_file "$candidate")"
+    if [ "$expected_pq_sha" != "$actual_pq_sha" ]; then
+      echo "packetsafari-pqverify checksum verification failed." >&2
+      return 1
+    fi
+  fi
+  PQVERIFY_BIN="$candidate"
+  return 0
+}
 
 verify_bootstrap_manifest() {
-  local manifest="$1" signature="$2" key="${TMP_DIR}/release-public.pem"
+  local manifest="$1" signature="$2" slhdsa_signature="$3"
+  local key="${TMP_DIR}/release-public.pem"
+  local slhdsa_key="${TMP_DIR}/release-slhdsa-public.pem"
+  local slhdsa_required=0
   BOOTSTRAP_UNSIGNED=0
   # Test the content, never the placeholder text: the release build substitutes every occurrence of the placeholder,
   # so comparing against it would always match on a built release and drop the pinned key.
@@ -68,8 +130,34 @@ verify_bootstrap_manifest() {
     *"BEGIN PUBLIC KEY"*) printf '%s\n' "${RELEASE_PUBLIC_KEY_PEM}" > "$key" ;;
     *) if [ -f "${SCRIPT_DIR}/keys/release-public.pem" ]; then cp "${SCRIPT_DIR}/keys/release-public.pem" "$key"; else key=""; fi ;;
   esac
-  if [ -n "$key" ] && [ -s "$signature" ] && openssl dgst -sha256 -verify "$key" -signature "$signature" "$manifest" >/dev/null 2>&1; then
-    return 0
+  case "${RELEASE_SLHDSA_PUBLIC_KEY_PEM}" in
+    *"BEGIN PUBLIC KEY"*)
+      printf '%s\n' "${RELEASE_SLHDSA_PUBLIC_KEY_PEM}" > "$slhdsa_key"
+      slhdsa_required=1
+      ;;
+    *)
+      if [ -f "${SCRIPT_DIR}/keys/release-slhdsa-public.pem" ]; then
+        cp "${SCRIPT_DIR}/keys/release-slhdsa-public.pem" "$slhdsa_key"
+        slhdsa_required=1
+      elif [ -s "$slhdsa_signature" ] && [ -f "${SCRIPT_DIR}/keys/ng-release-slhdsa-public.pem" ]; then
+        cp "${SCRIPT_DIR}/keys/ng-release-slhdsa-public.pem" "$slhdsa_key"
+        slhdsa_required=1
+      else
+        slhdsa_key=""
+      fi
+      ;;
+  esac
+  if [ -s "$slhdsa_signature" ]; then
+    slhdsa_required=1
+  fi
+  if [ -n "$key" ] && [ -s "$signature" ] && verify_classical_manifest "$key" "$signature" "$manifest"; then
+    if [ "$slhdsa_required" = "0" ]; then
+      return 0
+    fi
+    if [ -n "$slhdsa_key" ] && [ -s "$slhdsa_signature" ] && resolve_pqverify "$manifest" \
+        && "${PQVERIFY_BIN}" -pub "$slhdsa_key" -context packetsafari-release-v1 -sig "$slhdsa_signature" -in "$manifest" >/dev/null 2>&1; then
+      return 0
+    fi
   fi
   if [ "${PACKETSAFARI_BOOTSTRAP_ALLOW_UNSIGNED:-}" = "1" ]; then
     echo "WARNING: bootstrap manifest signature missing or invalid; continuing because PACKETSAFARI_BOOTSTRAP_ALLOW_UNSIGNED=1." >&2
@@ -181,7 +269,14 @@ else
   else
     fetch "bootstrap-manifest.json.sig" "${TMP_DIR}/bootstrap-manifest.json.sig" 2>/dev/null || true
   fi
-  verify_bootstrap_manifest "${TMP_DIR}/bootstrap-manifest.json" "${TMP_DIR}/bootstrap-manifest.json.sig"
+  if [ -f "${SCRIPT_DIR}/bootstrap-manifest.json.slhdsa.sig" ]; then
+    cp "${SCRIPT_DIR}/bootstrap-manifest.json.slhdsa.sig" "${TMP_DIR}/bootstrap-manifest.json.slhdsa.sig"
+  elif [ -n "${BOOTSTRAP_MANIFEST_URL}" ]; then
+    fetch_url "${BOOTSTRAP_MANIFEST_URL}.slhdsa.sig" "${TMP_DIR}/bootstrap-manifest.json.slhdsa.sig" 2>/dev/null || true
+  else
+    fetch "bootstrap-manifest.json.slhdsa.sig" "${TMP_DIR}/bootstrap-manifest.json.slhdsa.sig" 2>/dev/null || true
+  fi
+  verify_bootstrap_manifest "${TMP_DIR}/bootstrap-manifest.json" "${TMP_DIR}/bootstrap-manifest.json.sig" "${TMP_DIR}/bootstrap-manifest.json.slhdsa.sig"
 
   EXPECTED_ARCHIVE_SHA="$(python3 - <<'PY' "${TMP_DIR}/bootstrap-manifest.json"
 import json, sys
@@ -232,6 +327,15 @@ fi
 if [ "${BOOTSTRAP_UNSIGNED:-0}" != "1" ] && [ -s "${TMP_DIR}/release-public.pem" ]; then
   mkdir -p "${BUNDLE_DIR}/keys"
   cp "${TMP_DIR}/release-public.pem" "${BUNDLE_DIR}/keys/release-public.pem"
+fi
+if [ "${BOOTSTRAP_UNSIGNED:-0}" != "1" ] && [ -s "${TMP_DIR}/release-slhdsa-public.pem" ]; then
+  mkdir -p "${BUNDLE_DIR}/keys"
+  cp "${TMP_DIR}/release-slhdsa-public.pem" "${BUNDLE_DIR}/keys/release-slhdsa-public.pem"
+fi
+if [ "${BOOTSTRAP_UNSIGNED:-0}" != "1" ] && [ -n "${PQVERIFY_BIN:-}" ] && [ -x "${PQVERIFY_BIN}" ]; then
+  mkdir -p "${BUNDLE_DIR}/bin"
+  cp "${PQVERIFY_BIN}" "${BUNDLE_DIR}/bin/packetsafari-pqverify"
+  chmod 0755 "${BUNDLE_DIR}/bin/packetsafari-pqverify"
 fi
 
 ACTION="${1:-install}"

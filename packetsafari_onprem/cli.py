@@ -122,6 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
             help="PacketSafari release public key for offline bundle signature verification.",
         )
         command_parser.add_argument(
+            "--bundle-slhdsa-public-key",
+            help="PacketSafari SLH-DSA-SHA2-256s release public key for hybrid offline bundle verification.",
+        )
+        command_parser.add_argument(
             "--allow-unsigned-bundle",
             action="store_true",
             help="Development only: allow an unsigned offline bundle.",
@@ -131,6 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
         command_parser.add_argument(
             "--manifest-signature",
             help="Detached manifest signature path or URL. Defaults to the manifest source plus '.sig'.",
+        )
+        command_parser.add_argument(
+            "--manifest-slhdsa-signature",
+            help="Detached manifest SLH-DSA-SHA2-256s signature path or URL. Defaults to the manifest source plus '.slhdsa.sig'.",
         )
 
     proxy = subparsers.add_parser("deployment-proxy", help="Opt-in backend cutover; does not run an upgrade.")
@@ -160,6 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_manifest_signature_arg(install)
     install.add_argument("--license-public-key", help="License public key path or URL. Defaults to the PacketSafari key bundled with the ops tool.")
+    install.add_argument("--license-slhdsa-public-key", help="SLH-DSA-SHA2-256s license public key path or URL for hybrid licence verification.")
     install.add_argument(
         "--allow-bundled-license-public-key",
         action="store_true",
@@ -429,8 +438,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     content = subparsers.add_parser("content", help="Verify and operate the signed data-only security-content channel.")
     content.add_argument("action", choices=["check", "apply", "import", "status", "rollback"])
+    content.add_argument("pack_path", nargs="?", help="Local path or authenticated URL to a signed security-content pack.")
     content.add_argument("--pack", help="Local path or authenticated URL to a signed security-content pack.")
     content.add_argument("--public-key", help="Release public key. Defaults to the installed PacketSafari release key.")
+    content.add_argument("--slhdsa-public-key", help="SLH-DSA-SHA2-256s release public key for hybrid security-content verification.")
     content.add_argument("--allow-downgrade", action="store_true", help="Allow explicit activation of an older sequence.")
     add_download_args(content)
 

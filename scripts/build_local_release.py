@@ -16,6 +16,11 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from packetsafari_onprem import pqsig
+
 DEFAULT_DATA_ROOT = Path.home() / "packetsafari-data"
 # Go set (2 Dec 2026), the same images as the main repo's scripts/release_packetsafari.mjs SERVICES.
 # Service -> (Dockerfile, target or None). The manifest keys app, worker and agent-runner mark a Go release
@@ -284,18 +289,65 @@ def write_manifest(
     return path
 
 
+def derive_public_key(private_key: Path, public_key: Path, *, require_slhdsa: bool = False) -> None:
+    openssl_bin = pqsig.find_openssl(require_slhdsa=require_slhdsa)
+    run([openssl_bin, "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)])
+
+
 def ensure_rsa_key(private_key: Path, public_key: Path) -> None:
     private_key.parent.mkdir(parents=True, exist_ok=True)
     if not private_key.exists():
         run(["openssl", "genrsa", "-out", str(private_key), "3072"])
         private_key.chmod(0o600)
-    run(["openssl", "rsa", "-in", str(private_key), "-pubout", "-out", str(public_key)])
+    derive_public_key(private_key, public_key)
 
 
-def create_dev_license(output_dir: Path, key_dir: Path, version: str, channel: str, *, customer_email: str, allowed_versions: list[str] | None = None) -> tuple[Path, Path]:
-    private_key = key_dir / "dev-license-private.pem"
+def prepare_pqverify_binary(app_root: Path, output_dir: Path, *, platform: str, explicit: str | None = None) -> Path | None:
+    target = output_dir / "packetsafari-pqverify"
+    if explicit:
+        source = Path(explicit).expanduser().resolve()
+        if not source.is_file():
+            raise SystemExit(f"packetsafari-pqverify binary not found: {source}")
+        shutil.copy2(source, target)
+        target.chmod(0o755)
+        return target
+    cmd_dir = app_root / "backend-go" / "cmd" / "packetsafari-pqverify"
+    if not cmd_dir.is_dir() or not shutil.which("go"):
+        return None
+    parts = platform.split("/", 1)
+    goos = parts[0] if len(parts) == 2 and parts[0] else "linux"
+    goarch = parts[1] if len(parts) == 2 and parts[1] else "amd64"
+    env = {**os.environ, "CGO_ENABLED": "0", "GOOS": goos, "GOARCH": goarch}
+    run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(target), "./cmd/packetsafari-pqverify"],
+        cwd=app_root / "backend-go", env=env)
+    target.chmod(0o755)
+    return target
+
+
+def create_dev_license(
+    output_dir: Path,
+    key_dir: Path,
+    version: str,
+    channel: str,
+    *,
+    customer_email: str,
+    allowed_versions: list[str] | None = None,
+    private_key_override: Path | None = None,
+    slhdsa_private_key: Path | None = None,
+) -> tuple[Path, Path, Path | None]:
     public_key = output_dir / "license-public.pem"
-    ensure_rsa_key(private_key, public_key)
+    if private_key_override is not None:
+        private_key = private_key_override
+        derive_public_key(private_key, public_key)
+    else:
+        private_key = key_dir / "dev-license-private.pem"
+        ensure_rsa_key(private_key, public_key)
+    slhdsa_public_key: Path | None = None
+    extra_args: list[str] = []
+    if slhdsa_private_key is not None:
+        slhdsa_public_key = output_dir / "license-slhdsa-public.pem"
+        derive_public_key(slhdsa_private_key, slhdsa_public_key, require_slhdsa=True)
+        extra_args.extend(["--slhdsa-private-key", str(slhdsa_private_key)])
     token = output_dir / "license-token.json"
     run(
         [
@@ -303,6 +355,7 @@ def create_dev_license(output_dir: Path, key_dir: Path, version: str, channel: s
             str(REPO_ROOT / "scripts" / "license_create.py"),
             "--private-key",
             str(private_key),
+            *extra_args,
             "--customer-id",
             "local-dev",
             "--customer-email",
@@ -332,7 +385,7 @@ def create_dev_license(output_dir: Path, key_dir: Path, version: str, channel: s
             str(token),
         ]
     )
-    return token, public_key
+    return token, public_key, slhdsa_public_key
 
 
 def create_onprem_archive(output_dir: Path) -> Path:
@@ -360,15 +413,29 @@ def create_onprem_archive(output_dir: Path) -> Path:
 
 
 BOOTSTRAP_KEY_PLACEHOLDER = "@@PACKETSAFARI_RELEASE_PUBLIC_KEY@@"
+BOOTSTRAP_SLHDSA_KEY_PLACEHOLDER = "@@PACKETSAFARI_RELEASE_SLHDSA_PUBLIC_KEY@@"
 
 
-def write_bootstrap_files(output_dir: Path, *, release_public_key: Path | None = None, release_private_key: Path | None = None,
-                          release_version: str = "") -> None:
+def write_bootstrap_files(
+    output_dir: Path,
+    *,
+    release_public_key: Path | None = None,
+    release_private_key: Path | None = None,
+    release_slhdsa_public_key: Path | None = None,
+    release_slhdsa_private_key: Path | None = None,
+    pqverify_bin: Path | None = None,
+    release_version: str = "",
+) -> None:
     # Release round 1: this release's public key is pinned inside bootstrap.sh, and bootstrap-manifest.json is signed,
     # so bootstrap runs nothing whose checksum does not come from a signed file.
     script = (REPO_ROOT / "bootstrap.sh").read_text(encoding="utf-8")
     if release_public_key is not None:
         script = script.replace(BOOTSTRAP_KEY_PLACEHOLDER, release_public_key.read_text(encoding="utf-8").strip())
+    if release_slhdsa_public_key is not None:
+        script = script.replace(
+            BOOTSTRAP_SLHDSA_KEY_PLACEHOLDER,
+            release_slhdsa_public_key.read_text(encoding="utf-8").strip(),
+        )
     (output_dir / "bootstrap.sh").write_text(script, encoding="utf-8")
     (output_dir / "bootstrap.sh").chmod(0o755)
     version_path = REPO_ROOT / "VERSION"
@@ -382,24 +449,38 @@ def write_bootstrap_files(output_dir: Path, *, release_public_key: Path | None =
     if release_version:
         # `--release-url` resolves the bundle name from RELEASE (VERSION is the tooling version).
         (output_dir / "RELEASE").write_text(release_version + "\n", encoding="utf-8")
+    files = {
+        "packetsafari-onprem.tar.gz": {
+            "sha256": sha256(archive_path) if archive_path.exists() else "",
+        },
+        "packetsafari_onprem/cli.py": {
+            "sha256": sha256(REPO_ROOT / "packetsafari_onprem" / "cli.py"),
+        },
+    }
+    if pqverify_bin is not None and pqverify_bin.is_file():
+        files["packetsafari-pqverify"] = {"sha256": sha256(pqverify_bin)}
     manifest = {
         "schemaVersion": 1,
         "toolingVersion": version,
         "releaseVersion": release_version,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
-        "files": {
-            "packetsafari-onprem.tar.gz": {
-                "sha256": sha256(archive_path) if archive_path.exists() else "",
-            },
-            "packetsafari_onprem/cli.py": {
-                "sha256": sha256(REPO_ROOT / "packetsafari_onprem" / "cli.py"),
-            },
-        },
+        "files": files,
     }
-    (output_dir / "bootstrap-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    bootstrap_manifest = output_dir / "bootstrap-manifest.json"
+    bootstrap_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if release_private_key is not None:
-        run(["openssl", "dgst", "-sha256", "-sign", str(release_private_key), "-out",
-             str(output_dir / "bootstrap-manifest.json.sig"), str(output_dir / "bootstrap-manifest.json")])
+        pqsig.sign_classical_file(
+            release_private_key,
+            bootstrap_manifest,
+            output_dir / "bootstrap-manifest.json.sig",
+        )
+    if release_slhdsa_private_key is not None:
+        pqsig.sign_slhdsa_file(
+            release_slhdsa_private_key,
+            bootstrap_manifest,
+            pqsig.slhdsa_sig_path(bootstrap_manifest),
+            pqsig.CONTEXT_RELEASE,
+        )
 
 
 def write_install_notes(output_dir: Path, bundle_name: str, *, version: str, platform: str, dev_license: bool) -> Path:
@@ -457,6 +538,31 @@ def main() -> int:
     parser.add_argument("--customer-email", default="local-dev@packetsafari.com")
     parser.add_argument("--dev-license-allowed-version", action="append", default=[], help="Versions the development license allows (repeat; default: this build's version). Upgrade drills list both versions.")
     parser.add_argument("--key-dir", help="Private signing key directory. Defaults outside the distributable output directory.")
+    parser.add_argument(
+        "--release-signing-key",
+        default=os.getenv("PACKETSAFARI_RELEASE_CLASSICAL_SIGNING_KEY"),
+        help="Optional classical (RSA or Ed25519) release private key.",
+    )
+    parser.add_argument(
+        "--release-slhdsa-key",
+        default=os.getenv("PACKETSAFARI_RELEASE_SLHDSA_SIGNING_KEY") or os.getenv("SLHDSA_KEY"),
+        help="Optional SLH-DSA-SHA2-256s release private key for hybrid signatures.",
+    )
+    parser.add_argument(
+        "--license-signing-key",
+        default=os.getenv("PACKETSAFARI_LICENSE_CLASSICAL_SIGNING_KEY"),
+        help="Optional classical (RSA or Ed25519) license private key.",
+    )
+    parser.add_argument(
+        "--license-slhdsa-key",
+        default=os.getenv("PACKETSAFARI_LICENSE_SLHDSA_SIGNING_KEY"),
+        help="Optional SLH-DSA-SHA2-256s license private key for hybrid dev licence signatures.",
+    )
+    parser.add_argument(
+        "--pqverify-bin",
+        default=os.getenv("PACKETSAFARI_PQVERIFY_BIN"),
+        help="Optional prebuilt packetsafari-pqverify binary for the target platform.",
+    )
     parser.add_argument(
         "--security-content-pack",
         default=os.getenv("PACKETSAFARI_SECURITY_CONTENT_PACK"),
@@ -554,9 +660,32 @@ def main() -> int:
     if not notes.exists():
         notes.write_text(f"PacketSafari local on-prem release {version}.\n", encoding="utf-8")
 
-    release_private_key = key_dir / "release-private.pem"
     release_public_key = output_dir / "release-public.pem"
-    ensure_rsa_key(release_private_key, release_public_key)
+    if args.release_signing_key:
+        release_private_key = Path(args.release_signing_key).expanduser().resolve()
+        derive_public_key(release_private_key, release_public_key)
+    else:
+        release_private_key = key_dir / "release-private.pem"
+        ensure_rsa_key(release_private_key, release_public_key)
+    release_slhdsa_private_key = Path(args.release_slhdsa_key).expanduser().resolve() if args.release_slhdsa_key else None
+    release_slhdsa_public_key: Path | None = None
+    if release_slhdsa_private_key is not None:
+        release_slhdsa_public_key = output_dir / "release-slhdsa-public.pem"
+        derive_public_key(release_slhdsa_private_key, release_slhdsa_public_key, require_slhdsa=True)
+    pqverify_bin = prepare_pqverify_binary(
+        app_root,
+        output_dir,
+        platform=args.platform,
+        explicit=args.pqverify_bin,
+    ) if (release_slhdsa_private_key is not None or args.pqverify_bin) else None
+    pqsig.sign_classical_file(release_private_key, manifest, manifest.with_name(manifest.name + ".sig"))
+    if release_slhdsa_private_key is not None:
+        pqsig.sign_slhdsa_file(
+            release_slhdsa_private_key,
+            manifest,
+            pqsig.slhdsa_sig_path(manifest),
+            pqsig.CONTEXT_MANIFEST,
+        )
     tooling_archive = create_onprem_archive(output_dir)
 
     bundle_args = [
@@ -578,10 +707,30 @@ def main() -> int:
         str(release_private_key),
         "--no-pull",
     ]
+    if release_slhdsa_private_key is not None and release_slhdsa_public_key is not None:
+        bundle_args.extend([
+            "--sign-slhdsa-key",
+            str(release_slhdsa_private_key),
+            "--release-slhdsa-public-key",
+            str(release_slhdsa_public_key),
+        ])
+    if pqverify_bin is not None:
+        bundle_args.extend(["--pqverify-bin", str(pqverify_bin)])
     dev_license = not args.no_dev_license
     if dev_license:
-        token, license_public_key = create_dev_license(output_dir, key_dir, version, args.channel, customer_email=args.customer_email, allowed_versions=args.dev_license_allowed_version or None)
+        token, license_public_key, license_slhdsa_public_key = create_dev_license(
+            output_dir,
+            key_dir,
+            version,
+            args.channel,
+            customer_email=args.customer_email,
+            allowed_versions=args.dev_license_allowed_version or None,
+            private_key_override=Path(args.license_signing_key).expanduser().resolve() if args.license_signing_key else None,
+            slhdsa_private_key=Path(args.license_slhdsa_key).expanduser().resolve() if args.license_slhdsa_key else None,
+        )
         bundle_args.extend(["--license", str(token), "--license-public-key", str(license_public_key)])
+        if license_slhdsa_public_key is not None:
+            bundle_args.extend(["--license-slhdsa-public-key", str(license_slhdsa_public_key)])
     if args.split_size_mb:
         bundle_args.extend(["--split-size-mb", str(args.split_size_mb)])
     # D46: build records travel beside the manifest in the bundle (sbom/), not inside the product images.
@@ -590,8 +739,15 @@ def main() -> int:
         bundle_args.extend(["--sbom-dir", str(sbom_dir)])
     run(bundle_args)
 
-    write_bootstrap_files(output_dir, release_public_key=release_public_key, release_private_key=release_private_key,
-                          release_version=version)
+    write_bootstrap_files(
+        output_dir,
+        release_public_key=release_public_key,
+        release_private_key=release_private_key,
+        release_slhdsa_public_key=release_slhdsa_public_key,
+        release_slhdsa_private_key=release_slhdsa_private_key,
+        pqverify_bin=pqverify_bin,
+        release_version=version,
+    )
     install_notes = write_install_notes(output_dir, f"packetsafari-{version}-offline.tar.zst", version=version, platform=args.platform, dev_license=dev_license)
 
     print(json.dumps({

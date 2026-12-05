@@ -7,7 +7,7 @@ from product_capabilities import license_products_error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from license_common import b64url_encode, canonical_bytes, openssl_sign, write_json
+from license_common import b64url_encode, canonical_bytes, classical_token_alg, openssl_sign, pqsig, slhdsa_sign_license, write_json
 
 
 def monthly_limit(value: str) -> int:
@@ -27,6 +27,7 @@ def analysis_cpu_slots(value: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--private-key", required=True)
+    parser.add_argument("--slhdsa-private-key")
     parser.add_argument("--customer-id", required=True)
     parser.add_argument("--customer-name", default="")
     parser.add_argument("--customer-email", required=True)
@@ -104,12 +105,21 @@ def main() -> int:
         if error:
             parser.error(error)
     payload_bytes = canonical_bytes(payload)
-    signature = openssl_sign(Path(args.private_key), payload_bytes)
+    private_key = Path(args.private_key)
+    signature = openssl_sign(private_key, payload_bytes)
     token = {
-      "alg": "RS256",
-      "payload": b64url_encode(payload_bytes),
-      "signature": b64url_encode(signature),
+        "alg": classical_token_alg(private_key),
+        "payload": b64url_encode(payload_bytes),
+        "signature": b64url_encode(signature),
     }
+    if args.slhdsa_private_key:
+        slhdsa_sig = slhdsa_sign_license(Path(args.slhdsa_private_key).expanduser(), payload_bytes)
+        token["pq_signatures"] = {
+            pqsig.ALG_SLHDSA: {
+                "context": pqsig.CONTEXT_LICENCE,
+                "signature": b64url_encode(slhdsa_sig),
+            }
+        }
     write_json(Path(args.output), token)
     return 0
 

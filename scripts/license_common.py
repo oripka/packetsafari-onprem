@@ -5,10 +5,17 @@ import argparse
 import base64
 import json
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from packetsafari_onprem import pqsig
 
 
 def b64url_encode(data: bytes) -> str:
@@ -32,31 +39,51 @@ def default_expiry(days: int = 365) -> str:
     return (iso_now() + timedelta(days=days)).isoformat()
 
 
+def classical_token_alg(private_key: Path) -> str:
+    if private_key.is_file():
+        try:
+            if pqsig.detect_private_key_algorithm(private_key) == pqsig.ALG_ED25519:
+                return "EdDSA"
+        except ValueError:
+            pass
+    return "RS256"
+
+
 def openssl_sign(private_key: Path, payload: bytes) -> bytes:
-    proc = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(private_key)],
-        input=payload,
-        check=True,
-        capture_output=True,
-    )
-    return proc.stdout
+    _, signature = pqsig.sign_classical_bytes(private_key, payload)
+    return signature
 
 
-def openssl_verify(public_key: Path, payload: bytes, signature: bytes) -> None:
-    with tempfile.NamedTemporaryFile(delete=False) as handle:
-        handle.write(signature)
-        sig_path = Path(handle.name)
+def openssl_verify(public_key: Path, payload: bytes, signature: bytes, *, alg: str | None = None) -> None:
     try:
-        proc = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-verify", str(public_key), "-signature", str(sig_path)],
-            input=payload,
-            capture_output=True,
-            text=False,
+        pqsig.verify_classical_bytes(public_key, payload, signature, expected_alg=alg)
+    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(str(exc) or "Signature verification failed.") from exc
+
+
+def slhdsa_sign_license(private_key: Path, payload: bytes) -> bytes:
+    return pqsig.sign_slhdsa_bytes(private_key, payload, pqsig.CONTEXT_LICENCE)
+
+
+def slhdsa_verify_license(
+    public_key: Path,
+    payload: bytes,
+    signature: bytes,
+    *,
+    pqverify_bin: str | Path | None = None,
+    extra_dirs: tuple[Path, ...] = (),
+) -> None:
+    try:
+        pqsig.verify_slhdsa_bytes(
+            public_key,
+            payload,
+            signature,
+            pqsig.CONTEXT_LICENCE,
+            extra_dirs=extra_dirs,
+            pqverify_bin=pqverify_bin,
         )
-        if proc.returncode != 0:
-            raise SystemExit("Signature verification failed.")
-    finally:
-        sig_path.unlink(missing_ok=True)
+    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(str(exc) or "SLH-DSA-SHA2-256s license signature verification failed.") from exc
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:

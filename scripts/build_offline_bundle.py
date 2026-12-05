@@ -7,12 +7,17 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from packetsafari_onprem import pqsig
 
 
 def sha256(path: Path) -> str:
@@ -50,24 +55,24 @@ def write_checksums(root: Path) -> Path:
     checksums = root / "checksums.txt"
     lines = []
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.name in {"checksums.txt", "checksums.txt.sig"}:
+        if not path.is_file() or path.name in {"checksums.txt", "checksums.txt.sig", "checksums.txt.slhdsa.sig"}:
             continue
         lines.append(f"{sha256(path)}  {path.relative_to(root)}")
     checksums.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return checksums
 
 
-def sign_archive(archive: Path, private_key: Path) -> Path:
-    signature = archive.with_name(archive.name + ".sig")
-    subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out", str(signature), str(archive)], check=True)
+def sign_archive(archive: Path, private_key: Path, *, slhdsa_key: Path | None = None) -> Path:
+    signature = pqsig.sign_classical_file(private_key, archive, archive.with_name(archive.name + ".sig"))
+    if slhdsa_key is not None:
+        pqsig.sign_slhdsa_file(slhdsa_key, archive, pqsig.slhdsa_sig_path(archive), pqsig.CONTEXT_RELEASE)
     return signature
 
 
-def sign_checksums(checksums: Path, private_key: Path) -> None:
-    subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out", str(checksums.with_suffix(".txt.sig")), str(checksums)],
-        check=True,
-    )
+def sign_checksums(checksums: Path, private_key: Path, *, slhdsa_key: Path | None = None) -> None:
+    pqsig.sign_classical_file(private_key, checksums, checksums.with_suffix(".txt.sig"))
+    if slhdsa_key is not None:
+        pqsig.sign_slhdsa_file(slhdsa_key, checksums, pqsig.slhdsa_sig_path(checksums), pqsig.CONTEXT_RELEASE)
 
 
 def create_archive(bundle_root: Path, output: Path) -> None:
@@ -162,11 +167,19 @@ def main() -> int:
     parser.add_argument("--sbom-dir")
     parser.add_argument("--license", help="Optional license-token.json to include for fresh air-gapped installs.")
     parser.add_argument("--license-public-key", help="Optional license-public.pem to include for local/dev install bundles.")
+    parser.add_argument("--license-slhdsa-public-key", help="Optional license-slhdsa-public.pem to include for hybrid licence verification.")
     parser.add_argument("--release-public-key", help="Optional release-public.pem to include next to signed checksums.")
+    parser.add_argument("--release-slhdsa-public-key", help="Optional release-slhdsa-public.pem to include for hybrid verification.")
+    parser.add_argument("--pqverify-bin", help="Optional static packetsafari-pqverify binary to bundle under bin/.")
     parser.add_argument("--tooling-archive", help="Optional prebuilt packetsafari-onprem tooling archive to include.")
     parser.add_argument("--security-content-pack", help="Optional signed data-only security-content pack for air-gapped import.")
     parser.add_argument("--model-profiles-dir", help="Directory of importable model profile JSON files (for example the app repo's configuration/model-profiles). Copied into model-profiles/ in the bundle.")
     parser.add_argument("--sign-key", help="Private key used to sign checksums.txt.")
+    parser.add_argument(
+        "--sign-slhdsa-key",
+        default=os.getenv("PACKETSAFARI_RELEASE_SLHDSA_SIGNING_KEY") or os.getenv("SLHDSA_KEY"),
+        help="SLH-DSA-SHA2-256s private key used to emit .slhdsa.sig hybrid signatures.",
+    )
     parser.add_argument("--no-pull", action="store_true", help="Use local Docker image tags without pulling them first.")
     parser.add_argument("--split-size-mb", type=int, default=0)
     args = parser.parse_args()
@@ -189,6 +202,8 @@ def main() -> int:
             manifest,
             archive_source=Path(args.tooling_archive) if args.tooling_archive else None,
         )
+        if args.sign_slhdsa_key:
+            manifest["signaturePolicy"] = {"required": ["classical", pqsig.ALG_SLHDSA]}
         (root / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         if args.release_notes:
             shutil.copy2(Path(args.release_notes).expanduser(), root / "release-notes.md")
@@ -196,8 +211,20 @@ def main() -> int:
             shutil.copy2(Path(args.license).expanduser(), root / "license-token.json")
         if args.license_public_key:
             shutil.copy2(Path(args.license_public_key).expanduser(), root / "license-public.pem")
+        if args.license_slhdsa_public_key:
+            shutil.copy2(Path(args.license_slhdsa_public_key).expanduser(), root / "license-slhdsa-public.pem")
         if args.release_public_key:
             shutil.copy2(Path(args.release_public_key).expanduser(), root / "release-public.pem")
+        if args.release_slhdsa_public_key:
+            shutil.copy2(Path(args.release_slhdsa_public_key).expanduser(), root / "release-slhdsa-public.pem")
+        if args.pqverify_bin:
+            pq_source = Path(args.pqverify_bin).expanduser()
+            if not pq_source.is_file():
+                parser.error(f"pqverify binary not found: {pq_source}")
+            (root / "bin").mkdir(parents=True, exist_ok=True)
+            pq_target = root / "bin" / "packetsafari-pqverify"
+            shutil.copy2(pq_source, pq_target)
+            pq_target.chmod(0o755)
         if args.sbom_dir:
             shutil.copytree(Path(args.sbom_dir).expanduser(), root / "sbom", dirs_exist_ok=True)
         if args.security_content_pack:
@@ -247,13 +274,14 @@ def main() -> int:
             encoding="utf-8",
         )
 
+        slhdsa_sign_key = Path(args.sign_slhdsa_key).expanduser() if args.sign_slhdsa_key else None
         checksums = write_checksums(root)
         if args.sign_key:
-            sign_checksums(checksums, Path(args.sign_key).expanduser())
+            sign_checksums(checksums, Path(args.sign_key).expanduser(), slhdsa_key=slhdsa_sign_key)
         create_archive(root, output)
         if args.sign_key:
             # Release round 1: outer detached signature over the whole archive, checked BEFORE anything is extracted.
-            sign_archive(output, Path(args.sign_key).expanduser())
+            sign_archive(output, Path(args.sign_key).expanduser(), slhdsa_key=slhdsa_sign_key)
         if args.split_size_mb:
             split_file(output, args.split_size_mb)
     print(output)

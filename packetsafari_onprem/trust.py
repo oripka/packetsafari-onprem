@@ -13,11 +13,11 @@ as before). Hosts without a set (legacy line, SaaS) keep the old single-key look
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+
+from . import pqsig
 
 SCHEMA = 1
 
@@ -32,9 +32,27 @@ def _now() -> str:
 
 def fingerprint(public_key: Path) -> str:
     """sha256 over the DER form of the public key (stable across PEM formatting)."""
-    der = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(public_key), "-outform", "DER"],
-                         check=True, capture_output=True).stdout
-    return "sha256:" + hashlib.sha256(der).hexdigest()
+    return pqsig.public_key_fingerprint(public_key)
+
+
+def _key_algorithm(path: Path, item: dict | None = None) -> str:
+    recorded = str((item or {}).get("algorithm") or "").strip().lower()
+    if recorded:
+        return recorded
+    if path.is_file():
+        try:
+            return pqsig.detect_public_key_algorithm(path)
+        except ValueError:
+            return pqsig.ALG_RSA
+    return pqsig.ALG_RSA
+
+
+def _matches_family(alg: str, family: str | None) -> bool:
+    if family is None:
+        return True
+    if family == "classical":
+        return alg in pqsig.CLASSICAL_ALGORITHMS
+    return alg == family
 
 
 def load(state_dir: Path) -> dict | None:
@@ -64,7 +82,7 @@ def revoked_fingerprints(data: dict | None) -> set[str]:
     return {str(item.get("fingerprint")) for item in (data or {}).get("revoked", []) if isinstance(item, dict)}
 
 
-def active_keys(state_dir: Path) -> list[Path]:
+def active_keys(state_dir: Path, *, algorithm: str | None = None) -> list[Path]:
     data = load(state_dir)
     if data is None:
         return []
@@ -74,12 +92,22 @@ def active_keys(state_dir: Path) -> list[Path]:
         fp = str(item.get("fingerprint") or "")
         path = trust_dir(state_dir) / "keys" / (fp.replace(":", "_") + ".pem")
         if fp and fp not in revoked and path.is_file():
-            keys.append(path)
+            if _matches_family(_key_algorithm(path, item), algorithm):
+                keys.append(path)
     return keys
+
+
+def active_classical_keys(state_dir: Path) -> list[Path]:
+    return active_keys(state_dir, algorithm="classical")
+
+
+def active_slhdsa_keys(state_dir: Path) -> list[Path]:
+    return active_keys(state_dir, algorithm=pqsig.ALG_SLHDSA)
 
 
 def add_key(state_dir: Path, public_key: Path, *, source: str) -> str:
     fp = fingerprint(public_key)
+    alg = pqsig.detect_public_key_algorithm(public_key)
     data = load(state_dir) or {"schemaVersion": SCHEMA, "keys": [], "revoked": []}
     if fp in revoked_fingerprints(data):
         raise RuntimeError(f"Key {fp} is revoked on this host; it cannot be trusted again.")
@@ -89,7 +117,7 @@ def add_key(state_dir: Path, public_key: Path, *, source: str) -> str:
     target.write_bytes(public_key.read_bytes())
     target.chmod(0o644)
     if fp not in {str(item.get("fingerprint")) for item in data["keys"]}:
-        data["keys"].append({"fingerprint": fp, "addedAt": _now(), "source": source})
+        data["keys"].append({"fingerprint": fp, "algorithm": alg, "addedAt": _now(), "source": source})
     _save(state_dir, data)
     return fp
 
@@ -99,7 +127,21 @@ def revoke(state_dir: Path, fp: str, *, reason: str) -> None:
     if data is None:
         raise RuntimeError("This host has no release trust set (legacy line); nothing to revoke.")
     revoked = revoked_fingerprints(data)
-    remaining = [item for item in data["keys"] if str(item.get("fingerprint")) not in revoked | {fp}]
+    target_family = None
+    for item in data["keys"]:
+        if str(item.get("fingerprint")) == fp:
+            path = trust_dir(state_dir) / "keys" / (fp.replace(":", "_") + ".pem")
+            alg = _key_algorithm(path, item)
+            target_family = pqsig.ALG_SLHDSA if alg == pqsig.ALG_SLHDSA else "classical"
+            break
+    remaining = []
+    for item in data["keys"]:
+        item_fp = str(item.get("fingerprint") or "")
+        if item_fp in revoked | {fp}:
+            continue
+        path = trust_dir(state_dir) / "keys" / (item_fp.replace(":", "_") + ".pem")
+        if _matches_family(_key_algorithm(path, item), target_family):
+            remaining.append(item)
     if not remaining:
         raise RuntimeError("Refusing to revoke the last trusted release key; add its successor first.")
     if fp not in revoked:
@@ -107,19 +149,39 @@ def revoke(state_dir: Path, fp: str, *, reason: str) -> None:
     _save(state_dir, data)
 
 
-def ensure_seeded(state_dir: Path, public_key: Path | None, *, source: str) -> str | None:
+def ensure_seeded(
+    state_dir: Path,
+    public_key: Path | None,
+    *,
+    source: str,
+    slhdsa_public_key: Path | None = None,
+) -> str | None:
     """First ng install: trust the key that verified the bundle. No-op when a set exists or no key is known."""
-    if load(state_dir) is not None or public_key is None or not public_key.is_file():
-        return None
-    return add_key(state_dir, public_key, source=source)
+    seeded = None
+    if load(state_dir) is None and public_key is not None and public_key.is_file():
+        seeded = add_key(state_dir, public_key, source=source)
+    if slhdsa_public_key is not None and slhdsa_public_key.is_file():
+        if load(state_dir) is not None and not active_slhdsa_keys(state_dir):
+            add_key(state_dir, slhdsa_public_key, source=source)
+    return seeded
 
 
-def keys_for_verification(state_dir: Path, explicit: Path | None) -> list[Path] | None:
+def keys_for_verification(
+    state_dir: Path,
+    explicit: Path | None,
+    *,
+    algorithm: str | None = None,
+) -> list[Path] | None:
     """Keys a signature may be checked against, or None when the host has no trust set (old lookup applies)."""
     data = load(state_dir)
     if data is None:
         return None
-    keys = active_keys(state_dir)
+    family = algorithm or (
+        pqsig.ALG_SLHDSA
+        if explicit is not None and explicit.is_file() and pqsig.is_slhdsa_public_key(explicit)
+        else "classical"
+    )
+    keys = active_keys(state_dir, algorithm=family)
     if explicit is not None and explicit.is_file():
         fp = fingerprint(explicit)
         if fp in revoked_fingerprints(data):
@@ -127,6 +189,8 @@ def keys_for_verification(state_dir: Path, explicit: Path | None) -> list[Path] 
         if not any(fingerprint(k) == fp for k in keys):
             raise RuntimeError(f"The key passed for verification ({fp}) is not in this host's release trust set. "
                                "Trusted keys: `packetsafari-ops trust list`.")
+    if family == pqsig.ALG_SLHDSA:
+        return keys
     if not keys:
         raise RuntimeError("This host's release trust set has no active key; refusing to verify anything.")
     return keys
@@ -160,6 +224,17 @@ def describe(state_dir: Path) -> dict:
     if data is None:
         return {"trustSet": False, "message": "No release trust set (legacy line): the installed release key is used."}
     revoked = revoked_fingerprints(data)
-    return {"trustSet": True,
-            "keys": [{**item, "active": str(item.get("fingerprint")) not in revoked} for item in data["keys"]],
-            "revoked": data["revoked"]}
+    entries = []
+    for item in data["keys"]:
+        fp = str(item.get("fingerprint") or "")
+        path = trust_dir(state_dir) / "keys" / (fp.replace(":", "_") + ".pem")
+        entries.append({
+            **item,
+            "algorithm": _key_algorithm(path, item),
+            "active": fp not in revoked,
+        })
+    return {
+        "trustSet": True,
+        "keys": entries,
+        "revoked": data["revoked"],
+    }

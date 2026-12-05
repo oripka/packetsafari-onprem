@@ -35,6 +35,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--token", required=True)
     parser.add_argument("--private-key", required=True)
+    parser.add_argument("--slhdsa-private-key")
     parser.add_argument("--output", required=True)
     parser.add_argument("--days", type=int, default=365)
     args = parser.parse_args()
@@ -98,6 +99,8 @@ def main() -> int:
             cmd.extend(["--allowed-version", normalized])
     if not _bool_claim(_claim(payload, "agent_enabled", "agentEnabled", default=True)):
         cmd.append("--no-agent")
+    if args.slhdsa_private_key:
+        cmd.extend(["--slhdsa-private-key", args.slhdsa_private_key])
     subprocess.run(cmd, check=True)
     return 0
 
