@@ -686,6 +686,7 @@ def _restart_and_wait(ctx: SetupContext) -> None:
             raise SetupError(f"HTTPS could not be configured: {exc}", command="packetsafari-ops tls enable",
                              suggestion=exc.hint or "Fix the certificate input, then run setup again.") from exc
         ctx.report["tlsResult"] = {"publicUrl": result["publicUrl"], "selfSigned": bool(result.get("selfSigned"))}
+    operations.grant_app_state_files(ctx.layout)
     try:
         operations.docker_compose_up(ctx.layout, pull_policy="never")
     except Exception as exc:
