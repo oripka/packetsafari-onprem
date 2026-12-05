@@ -456,17 +456,23 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
     if journal['phase'] == 'preparing':
         print(f'Generation update: preparing {candidate}; serving generation and dependencies stay running', file=sys.stderr, flush=True)
         save(runtime.compose_file, configuration(staged, runtime.directory))
+        if serving['mode'] == 'go':
+            observed = [runtime.go_schema(journal['oldContainers'][api]), runtime.go_schema_service(name(api, candidate))]
+            if any('\n' in value for value in observed):
+                raise RuntimeError('Go schema migrations are pending; explicit maintenance (app-init) required')
+            if (schema and observed != schema['inputs']) or (not schema and observed[0] != observed[1]):
+                raise RuntimeError('Schema/model inputs changed; retained generations require compatible schema')
         dependencies = [s for s in candidate_services if s not in (name(api, candidate), name(worker_service, candidate))]
-        runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', *dependencies)
-        ready(runtime, dependencies, timeout)
-        runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', name(api, candidate))
-        ready(runtime, [name(api, candidate)], timeout)
-        inspect_schema = runtime.schema if serving['mode'] == 'python' else runtime.go_schema
-        observed = [inspect_schema(journal['oldContainers'][api]), inspect_schema(runtime.container(name(api, candidate)))]
-        if serving['mode'] == 'go' and any('\n' in value for value in observed):
-            raise RuntimeError('Go schema migrations are pending; explicit maintenance (app-init) required')
-        if (schema and observed != schema['inputs']) or (not schema and observed[0] != observed[1]):
-            raise RuntimeError('Schema/model inputs changed; retained generations require compatible schema')
+        if dependencies:
+            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', *dependencies)
+            ready(runtime, dependencies, timeout)
+        if api != worker_service:
+            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', name(api, candidate))
+            ready(runtime, [name(api, candidate)], timeout)
+            if serving['mode'] == 'python':
+                observed = [runtime.schema(journal['oldContainers'][api]), runtime.schema(runtime.container(name(api, candidate)))]
+                if (schema and observed != schema['inputs']) or (not schema and observed[0] != observed[1]):
+                    raise RuntimeError('Schema/model inputs changed; retained generations require compatible schema')
         # Save intent before candidate workers can consume messages. Any failure
         # after this boundary must retain both generations rather than kill jobs.
         journal['phase'] = 'starting-workers'
@@ -479,7 +485,7 @@ def _deploy(runtime, target_base, *, verify=lambda: None, commit=lambda receipt:
                 if actual != container or info['State']['StartedAt'] != journal['candidateStarts'][service]:
                     raise RuntimeError('Candidate restarted or was replaced; retain dependencies and inspect before resuming')
         else:
-            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', name(worker_service, candidate))
+            runtime.dc('up', '-d', '--no-deps', '--pull', 'never', '--force-recreate', name(worker_service, candidate))
             proxy.docker('update', '--restart=' + target_base['services'][worker_service].get('restart', 'always'),
                          runtime.container(name(worker_service, candidate)))
             journal['candidateContainers'] = {s: runtime.container(name(s, candidate)) for s in target_cohort}

@@ -208,13 +208,22 @@ print(h.hexdigest())
 """
         return proxy.docker('exec', container, 'python3', '-c', script).stdout.strip()
 
-    def go_schema(self, container):
-        """Database version and pending migrations as the Go api in this container sees them."""
-        output = proxy.docker('exec', container, '/packetsafari-api', 'migrate', 'status', timeout=60).stdout
+    @staticmethod
+    def _parse_go_schema(output):
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         if not lines or not lines[0].startswith('version '):
             raise RuntimeError('Go schema status has no version line')
         return '\n'.join([lines[0], *sorted(line for line in lines[1:] if line.startswith(('pending ', 'repair pending')))])
+
+    def go_schema(self, container):
+        """Database version and pending migrations as the Go api in this container sees them."""
+        output = proxy.docker('exec', container, '/packetsafari-api', 'migrate', 'status', timeout=60).stdout
+        return self._parse_go_schema(output)
+
+    def go_schema_service(self, service):
+        output = self.dc("run", "--rm", "--no-deps", "--pull", "never", "-T", "--entrypoint", "/packetsafari-api",
+                         service, "migrate", "status")
+        return self._parse_go_schema(output)
 
     def deploy(self, image, *, verify=lambda: None, commit=lambda receipt: None, timeout=120, context=None):
         """Caller holds deployment lock and verifies signed release/backup policy first."""
