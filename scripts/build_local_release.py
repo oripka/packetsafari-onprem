@@ -32,13 +32,11 @@ APP_DOCKERFILE_SERVICES = {
     "worker": ("backend-go/Dockerfile", "worker-production"),
     "packet-engine": ("Dockerfile", "packet-engine-production"),
     "agent-runner": ("backend-go/Dockerfile", "agent-runner"),
+    "postgres": ("infrastructure/postgres/Dockerfile", "postgres-lean"),
     "egress-proxy": ("configuration/iron-proxy/Dockerfile", None),
 }
 IMAGE_REPOSITORY_PREFIX = "packetsafari"
-# Pulled and retagged as packetsafari/<service>:<version> (postgres pinned as in docker-compose-production.yml).
-INFRA_IMAGES = {
-    "postgres": "postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5",
-}
+INFRA_IMAGES: dict[str, str] = {}
 # Pulled and kept under their digest reference: the rolling update requires the deployment proxy image as
 # name@sha256 (rolling_update.py). Same source as MIRRORED_IMAGES in release_packetsafari.mjs.
 DIGEST_IMAGES = {
