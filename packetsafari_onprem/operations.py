@@ -597,6 +597,10 @@ def grant_app_state_files(layout: "RuntimeLayout") -> None:
         # runtime.env and deployment-state.json 0640 below, secrets stay closed (gaia gate 20261204T204100).
         os.chown(state_dir, APP_UID, APP_GID)
         state_dir.chmod(0o775)
+    env_dir = layout.runtime_env_path.parent
+    if env_dir.is_dir() and not env_dir.is_symlink():
+        os.chown(env_dir, APP_UID, APP_GID)
+        env_dir.chmod(0o770)
     for path in (layout.runtime_env_path, layout.deployment_state_path):
         if path.exists() and not path.is_symlink():
             os.chown(path, APP_UID, APP_GID)
