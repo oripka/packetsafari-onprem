@@ -8217,6 +8217,46 @@ def identity_egress_check(layout: RuntimeLayout, runtime_env: dict[str, str]) ->
     return out | {"ok": True, "message": f"IdP reachable through the proxy ({len(reports)} endpoint(s))."}
 
 
+def _go_ai_endpoint_probe(layout: RuntimeLayout, runtime_env: dict[str, str]) -> dict[str, object]:
+    provider_type = str(runtime_env.get("PACKETSAFARI_AI_PROVIDER_TYPE") or "").strip().lower()
+    base_url = str(runtime_env.get("PACKETSAFARI_AI_PROVIDER_BASE_URL") or "").strip().rstrip("/")
+    probe_url = ""
+    if base_url:
+        if provider_type == "ollama":
+            probe_url = f"{base_url}/api/tags"
+        elif base_url.endswith("/v1"):
+            probe_url = f"{base_url}/models"
+        else:
+            probe_url = f"{base_url}/v1/models"
+    elif provider_type == "anthropic_bedrock":
+        region = str(runtime_env.get("PACKETSAFARI_BEDROCK_REGION") or runtime_env.get("AWS_REGION") or "eu-central-1").strip()
+        probe_url = f"https://bedrock-runtime.{region}.amazonaws.com"
+    elif provider_type == "anthropic":
+        probe_url = "https://api.anthropic.com/v1/models"
+    elif provider_type == "openai":
+        probe_url = "https://api.openai.com/v1/models"
+    if not probe_url:
+        return {"ok": True, "providerType": provider_type or "unconfigured", "status": "not_configured",
+                "message": "No external AI endpoint configured in runtime.env."}
+    try:
+        reports = _proxy_probe(layout, runtime_env, [probe_url])
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"ok": False, "providerType": provider_type, "baseUrl": probe_url,
+                "error": f"probe failed: {exc.__class__.__name__}: {str(exc)[:200]}"}
+    report = reports[0] if reports else {}
+    report.pop("body", None)
+    if report.get("refusedBy"):
+        return {"ok": False, "providerType": provider_type, "baseUrl": probe_url,
+                "refusedBy": report["refusedBy"],
+                "error": f"egress proxy rule '{report['refusedBy']}' refused {report.get('host')}:{report.get('port')}"}
+    if not report.get("reachable"):
+        return {"ok": False, "providerType": provider_type, "baseUrl": probe_url,
+                "error": str(report.get("error") or "endpoint unreachable through egress proxy")}
+    return {"ok": True, "providerType": provider_type, "baseUrl": probe_url,
+            "httpStatus": report.get("status"),
+            "message": f"AI endpoint reachable through the egress proxy ({probe_url})."}
+
+
 def _ai_endpoint_probe(layout: RuntimeLayout) -> dict[str, object]:
     """Run the application's own provider connection test (same code as Admin → Test connection)."""
     probe = """
@@ -8463,11 +8503,6 @@ def doctor_deployment(args) -> dict:
     add_check("packet_engine", bool(packet_engine.get("ok")), **packet_engine)
 
     if go:
-        # TODO(go-port): the intelligence state probe imports the Python package inside the backend;
-        # the Go images have no shell or Python. Reported, not hidden, until a Go probe exists.
-        add_check("intelligence_updates", True, status="not_checked", warning=True,
-                  message="Intelligence update state is not checked for the Go service set yet.")
-        # The active security-content generation (embedded pack from app-init, or an offline `content apply`).
         try:
             content = _content_backend_command(layout, ["status"])
             active = content.get("active") if isinstance(content.get("active"), dict) else {}
@@ -8477,8 +8512,15 @@ def doctor_deployment(args) -> dict:
                       channel=str(active.get("channel") or ""), rollbackAvailable=bool(content.get("rollback_available")),
                       message=(f"Security content sequence {sequence}, version {active.get('version') or '?'}"
                                if content_ok else f"No active security content ({content.get('last_error') or content.get('status')})"))
+            add_check("intelligence_updates", True, status="active" if content_ok else "inactive",
+                      warning=not content_ok, source="security_content", sequence=sequence,
+                      version=str(active.get("version") or ""),
+                      message=(f"Security content active (sequence {sequence}, version {active.get('version') or '?'})"
+                               if content_ok else "No active security content pack loaded."))
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
             add_check("security_content", False, error=str(exc)[:300])
+            add_check("intelligence_updates", True, status="error", warning=True, source="security_content",
+                      error=str(exc)[:300])
     else:
         intelligence = _backend_intelligence_probe(layout)
         add_check("intelligence_updates", bool(intelligence.get("ok")), **intelligence)
@@ -8492,12 +8534,8 @@ def doctor_deployment(args) -> dict:
         else:
             isolation = _airgapped_isolation_probe(layout)
             add_check("airgapped_isolation", bool(isolation.get("ok")), **isolation)
-    if profile == "onprem" and not onboarding and not _truthy(runtime_env.get("PACKETSAFARI_FEATURE_DISABLE_ALL_AI")) and go:
-        # TODO(go-port): the provider connection test imports the Python package; no Go probe yet.
-        add_check("ai_endpoint", True, warning=True, error="not_checked_for_go_set")
-    elif profile == "onprem" and not onboarding and not _truthy(runtime_env.get("PACKETSAFARI_FEATURE_DISABLE_ALL_AI")):
-        ai_probe = _ai_endpoint_probe(layout)
-        # Reported as a warning: a model server that is down must not block an upgrade.
+    if profile == "onprem" and not onboarding and not _truthy(runtime_env.get("PACKETSAFARI_FEATURE_DISABLE_ALL_AI")):
+        ai_probe = _go_ai_endpoint_probe(layout, runtime_env) if go else _ai_endpoint_probe(layout)
         add_check("ai_endpoint", True, **{**ai_probe, "warning": not bool(ai_probe.get("ok"))})
     if profile == "onprem":
         identity = identity_egress_check(layout, runtime_env)
