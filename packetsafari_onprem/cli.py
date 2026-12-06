@@ -23,8 +23,10 @@ if __package__ in {None, ""}:
         DEFAULT_RUNTIME_ROOT,
         detect_runtime_root,
         diagnostics_logs,
+        diagnostics_report,
         diagnostics_restart,
         doctor_deployment,
+        format_diagnostics_report,
         refresh_component_inventory,
         format_healthcheck_report,
         healthcheck_deployment,
@@ -63,8 +65,10 @@ else:
         DEFAULT_RUNTIME_ROOT,
         detect_runtime_root,
         diagnostics_logs,
+        diagnostics_report,
         diagnostics_restart,
         doctor_deployment,
+        format_diagnostics_report,
         refresh_component_inventory,
         format_healthcheck_report,
         healthcheck_deployment,
@@ -463,12 +467,15 @@ def build_parser() -> argparse.ArgumentParser:
     iam.add_argument("--username")
     iam.add_argument("--password")
 
-    diagnostics = subparsers.add_parser("diagnostics", help="Restart services or inspect logs.")
-    diagnostics.add_argument("action", choices=["restart", "logs"])
+    diagnostics = subparsers.add_parser("diagnostics", help="Restart services, inspect logs, or print a copy-pasteable support report.")
+    diagnostics.add_argument("action", choices=["restart", "logs", "report"])
     diagnostics.add_argument("--service")
-    diagnostics.add_argument("--container", default="packetsafari-backend")
+    diagnostics.add_argument("--container", default="packetsafari-app")
     diagnostics.add_argument("--since", default="15m")
     diagnostics.add_argument("--tail", type=int, default=200)
+    diagnostics.add_argument("--llm-url", help="Override local LLM base URL to probe for `diagnostics report`.")
+    diagnostics.add_argument("--model", help="Override model ID to test with tool-calling ping in `diagnostics report`.")
+    diagnostics.add_argument("--json", action="store_true", help="Output raw JSON for `diagnostics report`.")
 
     tui = subparsers.add_parser("tui", help="Launch the guided operator prompts.")
     tui.add_argument("--api-base-url")
@@ -847,6 +854,10 @@ def _main(argv: list[str] | None = None) -> int:
         if args.action == "restart":
             print(json.dumps(diagnostics_restart(args), indent=2))
             return 0
+        if args.action == "report":
+            report = diagnostics_report(args)
+            print(json.dumps(report, indent=2) if getattr(args, "json", False) else format_diagnostics_report(report))
+            return 0 if report.get("doctorOk") else 1
         return diagnostics_logs(args)
     if args.command == "tui":
         run_menu(runtime_root=args.runtime_root, container_runtime_root=args.container_runtime_root, api_base_url=args.api_base_url)

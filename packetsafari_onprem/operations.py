@@ -9281,6 +9281,285 @@ def diagnostics_logs(args) -> int:
     return subprocess.run(command, check=False).returncode
 
 
+_SUPPORT_REDACT_PATTERNS = [
+    (re.compile(r"(?i)(authorization\s*:\s*)(bearer\s+)?[^\s\"',;]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"\b(psapi_|pssvc_|sk-ant-|sk-proj-|sk-)[A-Za-z0-9._\-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(password|passwd|secret|api_key|apikey|token|totp_secret)(\s*[=:]\s*)([^\s\"',;}]+)"), r"\1\2[REDACTED]"),
+]
+
+
+def _redact_support_text(text: str) -> str:
+    out = str(text or "")
+    for pattern, repl in _SUPPORT_REDACT_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+LLM_POST_PROXY_PROBE = r"""
+scheme=$1 host=$2 port=$3 path=$4 body_b64=$5
+body=$(printf '%s' "$body_b64" | base64 -d)
+len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+if [ "$scheme" = https ]; then
+  out=$(printf 'POST %s HTTP/1.0\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nUser-Agent: packetsafari-ops-support\r\n\r\n%s' "$path" "$host" "$len" "$body" \
+    | timeout 20 openssl s_client -brief -ign_eof -proxy "$PROXY_HOST:$PROXY_PORT" -connect "$host:$port" -servername "$host" 2>&1 | head -c 65536)
+else
+  out=$( { exec 3<>"/dev/tcp/$PROXY_HOST/$PROXY_PORT" \
+    && printf 'POST http://%s:%s%s HTTP/1.0\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nUser-Agent: packetsafari-ops-support\r\n\r\n%s' "$host" "$port" "$path" "$host" "$len" "$body" >&3 \
+    && timeout 20 cat <&3; } 2>&1 | head -c 65536)
+fi
+printf '%s' "$out" | base64 | tr -d '\n'; printf '\n'
+"""
+
+
+def _proxy_post_json(layout: RuntimeLayout, runtime_env: dict[str, str], url: str, payload: dict[str, object]) -> dict[str, object]:
+    proxy = urllib.parse.urlparse(str(runtime_env.get("PACKETSAFARI_EGRESS_PROXY_URL") or "http://egress-proxy:10000"))
+    target = _identity_target(url)
+    app = "packetsafari-app" if _runs_go_set(layout) else "packetsafari-backend"
+    started = int(time.time()) - 1
+    image = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}}", "packetsafari-egress-proxy"],
+                           check=True, capture_output=True, text=True, timeout=20).stdout.strip()
+    body_b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--network", f"container:{app}", "--entrypoint", "bash",
+         "--cap-drop", "ALL", "--read-only", "--security-opt", "no-new-privileges",
+         "-e", f"PROXY_HOST={proxy.hostname or 'egress-proxy'}", "-e", f"PROXY_PORT={proxy.port or 10000}",
+         image, "-c", LLM_POST_PROXY_PROBE, "probe",
+         str(target["scheme"]), str(target["host"]), str(target["port"]), str(target["path"]), body_b64],
+        check=True, capture_output=True, text=True, timeout=35,
+    )
+    raw = (result.stdout.splitlines() or [""])[0]
+    try:
+        text = base64.b64decode(raw).decode("utf-8", "replace")
+    except ValueError:
+        text = ""
+    start = text.find("CONNECTION ESTABLISHED") if target["scheme"] == "https" else 0
+    status_at = text.find("HTTP/1.", start) if start >= 0 else -1
+    head, _, body = text[status_at:].replace("\r\n", "\n").partition("\n\n") if status_at >= 0 else ("", "", "")
+    status_line = head.split("\n", 1)[0]
+    status = int(status_line.split()[1]) if len(status_line.split()) > 1 and status_line.split()[1].isdigit() else 0
+    logs = subprocess.run(["docker", "logs", "--since", str(started), "packetsafari-egress-proxy"],
+                          check=False, capture_output=True, text=True, timeout=15)
+    refused_by = ""
+    for line in (logs.stdout + "\n" + logs.stderr).splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        audit = entry.get("audit") if isinstance(entry, dict) else None
+        if isinstance(audit, dict) and entry.get("rejected_by"):
+            authority = str(audit.get("host") or "").lower().split(":", 1)[0].strip("[]")
+            if authority == str(target["host"]):
+                refused_by = str(entry["rejected_by"])
+    out: dict[str, object] = {"url": url, "status": status}
+    if refused_by:
+        out.update(reachable=False, refusedBy=refused_by)
+    elif status:
+        snippet = _redact_support_text(" ".join(body.split()))[:260]
+        out.update(reachable=True, ok=(200 <= status < 300), snippet=snippet)
+    else:
+        detail = [line.strip() for line in text.splitlines() if line.strip() and "verify error" not in line]
+        out.update(reachable=False, ok=False, error=_redact_support_text((detail[-1] if detail else "no answer")[:200]))
+    return out
+
+
+def _probe_local_llm_support(layout: RuntimeLayout, runtime_env: dict[str, str], llm_url: str = "", model: str = "") -> dict[str, object]:
+    base = str(llm_url or runtime_env.get("PACKETSAFARI_AI_PROVIDER_BASE_URL") or "").strip().rstrip("/")
+    provider_type = str(runtime_env.get("PACKETSAFARI_AI_PROVIDER_TYPE") or "").strip().lower()
+    if not base:
+        return {"configured": False, "message": "No local LLM base URL configured or passed via --llm-url."}
+    v1_base = base if base.endswith("/v1") else f"{base}/v1"
+    models_url = f"{base}/api/tags" if provider_type == "ollama" and not llm_url else f"{v1_base}/models"
+    out: dict[str, object] = {"configured": True, "baseUrl": base, "modelsUrl": models_url}
+    discovered: list[str] = []
+    try:
+        reports = _proxy_probe(layout, runtime_env, [models_url])
+        rep = reports[0] if reports else {}
+        body = str(rep.pop("body", "") or "")
+        out["modelsProbe"] = {
+            "status": rep.get("status", 0),
+            "reachable": bool(rep.get("reachable")),
+            **({"refusedBy": rep["refusedBy"]} if rep.get("refusedBy") else {}),
+            **({"error": _redact_support_text(str(rep["error"]))} if rep.get("error") else {}),
+        }
+        try:
+            doc = json.loads(body)
+            if isinstance(doc, dict):
+                rows = doc.get("data") or doc.get("models") or []
+                if isinstance(rows, list):
+                    for item in rows[:10]:
+                        if isinstance(item, dict):
+                            mid = str(item.get("id") or item.get("name") or "").strip()
+                            if mid:
+                                discovered.append(mid)
+        except ValueError:
+            if body and rep.get("status", 0) >= 400:
+                out["modelsProbe"]["snippet"] = _redact_support_text(" ".join(body.split()))[:220]
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        out["modelsProbe"] = {"reachable": False, "error": f"{exc.__class__.__name__}: {str(exc)[:180]}"}
+    out["discoveredModels"] = discovered
+    target_model = str(model or runtime_env.get("PACKETSAFARI_AI_DEFAULT_MODEL") or (discovered[0] if discovered else "")).strip()
+    out["testedModel"] = target_model
+    if not target_model or not bool((out.get("modelsProbe") or {}).get("reachable")):
+        return out
+    ping_tool_resp = {
+        "type": "function",
+        "name": "ping",
+        "description": "Health check tool",
+        "parameters": {"type": "object", "properties": {"echo": {"type": "string"}}, "required": ["echo"]},
+    }
+    ping_tool_chat = {
+        "type": "function",
+        "function": {
+            "name": "ping",
+            "description": "Health check tool",
+            "parameters": {"type": "object", "properties": {"echo": {"type": "string"}}, "required": ["echo"]},
+        },
+    }
+    try:
+        out["responsesProbe"] = _proxy_post_json(
+            layout, runtime_env, f"{v1_base}/responses",
+            {"model": target_model, "input": "Reply with OK.", "tools": [ping_tool_resp], "max_output_tokens": 16},
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        out["responsesProbe"] = {"reachable": False, "ok": False, "error": f"{exc.__class__.__name__}: {str(exc)[:180]}"}
+    try:
+        out["chatCompletionsProbe"] = _proxy_post_json(
+            layout, runtime_env, f"{v1_base}/chat/completions",
+            {"model": target_model, "messages": [{"role": "user", "content": "Reply with OK."}], "tools": [ping_tool_chat], "max_tokens": 16},
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        out["chatCompletionsProbe"] = {"reachable": False, "ok": False, "error": f"{exc.__class__.__name__}: {str(exc)[:180]}"}
+    return out
+
+
+def _collect_recent_support_errors(since: str = "15m", limit: int = 15) -> list[str]:
+    lines: list[str] = []
+    error_re = re.compile(r"(?i)\b(error|fatal|panic|refused|rejected_by|status=[45]\d\d|unauthorized|forbidden|timeout|oom)\b")
+    for container in ("packetsafari-app", "packetsafari-egress-proxy", "packetsafari-packet-engine"):
+        res = subprocess.run(["docker", "logs", f"--since={since}", "--tail=120", container],
+                             check=False, capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            continue
+        combined = (res.stdout + "\n" + res.stderr).splitlines()
+        matched = [line.strip() for line in combined if line.strip() and error_re.search(line)]
+        for item in matched[-6:]:
+            lines.append(f"[{container}] {_redact_support_text(item)[:220]}")
+    return lines[-limit:]
+
+
+def diagnostics_report(args) -> dict[str, object]:
+    layout = runtime_layout(args.runtime_root, args.container_runtime_root)
+    runtime_env = parse_env_file(layout.runtime_env_path) if layout.runtime_env_path.exists() else {}
+    manifest = _read_json(layout.release_manifest_path) if layout.release_manifest_path.exists() else {}
+    try:
+        doctor = doctor_deployment(args)
+    except Exception as exc:
+        doctor = {"ok": False, "checks": [{"name": "doctor_error", "ok": False, "error": str(exc)[:200]}]}
+    compact_checks = []
+    for chk in doctor.get("checks") or []:
+        if not isinstance(chk, dict):
+            continue
+        compact_checks.append({
+            "name": chk.get("name"),
+            "ok": bool(chk.get("ok")),
+            "warning": bool(chk.get("warning")),
+            "summary": _redact_support_text(str(chk.get("error") or chk.get("message") or chk.get("status") or ""))[:180],
+        })
+    containers: list[str] = []
+    ps = subprocess.run(["docker", "ps", "-a", "--filter", "name=packetsafari-", "--format", "{{.Names}} | {{.Status}} | {{.Image}}"],
+                        check=False, capture_output=True, text=True, timeout=15)
+    if ps.returncode == 0:
+        containers = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    approved_ai_hosts: list[str] = []
+    try:
+        registry = _load_endpoint_egress_registry(layout, "ai")
+        for entry in registry.get("approved_hosts") or []:
+            if isinstance(entry, dict):
+                host_val = str(entry.get("host") or "").strip()
+                port_val = entry.get("port")
+                if host_val:
+                    approved_ai_hosts.append(f"{host_val}:{port_val}" if port_val else host_val)
+            elif isinstance(entry, str) and entry.strip():
+                approved_ai_hosts.append(entry.strip())
+    except Exception:
+        pass
+    llm_url = str(getattr(args, "llm_url", "") or "").strip()
+    model = str(getattr(args, "model", "") or "").strip()
+    since = str(getattr(args, "since", "15m") or "15m").strip()
+    return {
+        "generatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "host": {
+            "platform": f"{os.uname().sysname} {os.uname().release} ({os.uname().machine})",
+            "runtimeRoot": str(layout.runtime_root),
+        },
+        "release": {
+            "version": str(manifest.get("version") or "unknown"),
+            "profile": str(runtime_env.get("PACKETSAFARI_DEPLOYMENT_PROFILE") or "onprem"),
+            "connectivityPolicy": str(runtime_env.get("PACKETSAFARI_CONNECTIVITY_POLICY") or "connected"),
+            "goRuntime": _runs_go_set(layout),
+        },
+        "doctorOk": bool(doctor.get("ok")),
+        "checks": compact_checks,
+        "containers": containers,
+        "approvedAiHosts": approved_ai_hosts,
+        "llmProbe": _probe_local_llm_support(layout, runtime_env, llm_url=llm_url, model=model),
+        "recentErrors": _collect_recent_support_errors(since=since),
+    }
+
+
+def format_diagnostics_report(report: dict[str, object]) -> str:
+    rel = report.get("release") if isinstance(report.get("release"), dict) else {}
+    host = report.get("host") if isinstance(report.get("host"), dict) else {}
+    lines = [
+        "=== BEGIN PACKETSAFARI SUPPORT REPORT ===",
+        f"Generated: {report.get('generatedAtUtc')} | Version: {rel.get('version')} | Profile: {rel.get('profile')} | Connectivity: {rel.get('connectivityPolicy')}",
+        f"Host: {host.get('platform')} | RuntimeRoot: {host.get('runtimeRoot')}",
+        f"Doctor overall OK: {report.get('doctorOk')}",
+        "",
+        "[Doctor checks]",
+    ]
+    for chk in report.get("checks") or []:
+        if not isinstance(chk, dict):
+            continue
+        state = "FAIL" if not chk.get("ok") else ("WARN" if chk.get("warning") else "OK")
+        summary = f" - {chk.get('summary')}" if chk.get("summary") else ""
+        lines.append(f"  {state:4s} {chk.get('name')}{summary}")
+    lines.append("")
+    lines.append("[Containers]")
+    for row in report.get("containers") or ["(none found)"]:
+        lines.append(f"  {row}")
+    lines.append("")
+    lines.append(f"[Approved AI egress hosts] {', '.join(report.get('approvedAiHosts') or []) or '(none)'}")
+    llm = report.get("llmProbe") if isinstance(report.get("llmProbe"), dict) else {}
+    lines.append("[Local LLM probe]")
+    if not llm.get("configured"):
+        lines.append(f"  {llm.get('message') or 'Not configured.'}")
+    else:
+        mp = llm.get("modelsProbe") if isinstance(llm.get("modelsProbe"), dict) else {}
+        lines.append(f"  Base URL: {llm.get('baseUrl')} | Models endpoint status={mp.get('status')} reachable={mp.get('reachable')}"
+                     + (f" refusedBy={mp.get('refusedBy')}" if mp.get("refusedBy") else "")
+                     + (f" error={mp.get('error')}" if mp.get("error") else ""))
+        lines.append(f"  Discovered models: {', '.join(llm.get('discoveredModels') or []) or '(none)'}")
+        if llm.get("testedModel"):
+            lines.append(f"  Tested model: {llm.get('testedModel')}")
+        for label, key in (("POST /v1/responses (tool ping)", "responsesProbe"), ("POST /v1/chat/completions (tool ping)", "chatCompletionsProbe")):
+            p = llm.get(key)
+            if isinstance(p, dict):
+                detail = p.get("refusedBy") or p.get("error") or (p.get("snippet") if not p.get("ok") else "OK")
+                lines.append(f"  {label}: HTTP {p.get('status', 0)} ok={p.get('ok')} ({detail})")
+    errs = report.get("recentErrors") or []
+    lines.append("")
+    lines.append(f"[Recent error/warn lines ({len(errs)})]")
+    if not errs:
+        lines.append("  (none)")
+    else:
+        for e in errs:
+            lines.append(f"  {e}")
+    lines.append("=== END PACKETSAFARI SUPPORT REPORT ===")
+    return "\n".join(lines)
+
+
 def show_runtime_env(layout: RuntimeLayout) -> str:
     if not layout.runtime_env_path.exists():
         return ""

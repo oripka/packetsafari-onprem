@@ -171,6 +171,7 @@ def main() -> int:
     parser.add_argument("--release-public-key", help="Optional release-public.pem to include next to signed checksums.")
     parser.add_argument("--release-slhdsa-public-key", help="Optional release-slhdsa-public.pem to include for hybrid verification.")
     parser.add_argument("--pqverify-bin", help="Optional static packetsafari-pqverify binary to bundle under bin/.")
+    parser.add_argument("--cli-dir", help="Optional directory of packetsafari operator CLI binaries to bundle under cli/.")
     parser.add_argument("--tooling-archive", help="Optional prebuilt packetsafari-onprem tooling archive to include.")
     parser.add_argument("--security-content-pack", help="Optional signed data-only security-content pack for air-gapped import.")
     parser.add_argument("--model-profiles-dir", help="Directory of importable model profile JSON files (for example the app repo's configuration/model-profiles). Copied into model-profiles/ in the bundle.")
@@ -252,6 +253,22 @@ def main() -> int:
                 "path": "model-profiles",
                 "files": sorted(str(path.relative_to(root)) for path in (root / "model-profiles").rglob("*.json")),
             }
+            (root / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        if args.cli_dir:
+            src_cli = Path(args.cli_dir).expanduser().resolve()
+            if not src_cli.is_dir():
+                raise SystemExit(f"CLI directory not found: {src_cli}")
+            cli_dst = root / "cli"
+            cli_dst.mkdir(parents=True, exist_ok=True)
+            bundled_cli = []
+            for entry in sorted(src_cli.iterdir()):
+                if entry.is_file() and not entry.is_symlink():
+                    dest = cli_dst / entry.name
+                    shutil.copy2(entry, dest)
+                    dest.chmod(0o755)
+                    bundled_cli.append({"name": entry.name, "path": f"cli/{entry.name}", "sha256": sha256(dest)})
+            manifest["cliBinaries"] = bundled_cli
             (root / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
         image_metadata = []
