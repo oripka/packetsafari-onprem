@@ -4604,6 +4604,53 @@ def ensure_ecr_credential_helper_ready(layout: RuntimeLayout) -> None:
         )
 
 
+_TRANSIENT_DOCKER_ERRORS = (
+    "unexpected eof",
+    "eof",
+    "connection reset",
+    "broken pipe",
+    "cannot connect to the docker daemon",
+    "temporarily unavailable",
+    "context deadline exceeded",
+    "client.timeout",
+    "connection refused",
+)
+
+
+def _run_docker_compose_with_retry(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    attempts: int = 3,
+    backoff_seconds: float = 3.0,
+) -> None:
+    last_exc: subprocess.CalledProcessError | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+        if result.stdout:
+            sys.stdout.write(result.stdout)
+            sys.stdout.flush()
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+            sys.stderr.flush()
+        if result.returncode == 0:
+            return
+        last_exc = subprocess.CalledProcessError(result.returncode, command, output=result.stdout, stderr=result.stderr)
+        combined = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
+        transient = any(token in combined for token in _TRANSIENT_DOCKER_ERRORS)
+        if not transient or attempt >= attempts:
+            raise last_exc
+        delay = backoff_seconds * attempt
+        print(
+            f"Transient Docker daemon error during compose command (attempt {attempt}/{attempts}); retrying in {delay:.0f}s...",
+            file=sys.stderr,
+            flush=True,
+        )
+        time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
 def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = None, pull_policy: str | None = None,
                       force_recreate: bool = False) -> None:
     if layout.kind == "local-data-root":
@@ -4628,15 +4675,12 @@ def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = Non
             command.extend(["--force-recreate", *(["--no-deps"] if services else [])])
         if services:
             command.extend(services)
-        subprocess.run(command, check=True, cwd=repo_root)
+        _run_docker_compose_with_retry(command, cwd=repo_root)
         return
     command = [*_compose_base_command(layout), "up", "-d"]
     if pull_policy:
         command.extend(["--pull", pull_policy])
     if force_recreate:
-        # A changed file behind an unchanged bind mount (a new certificate) does not change the compose config, so
-        # `up -d` alone keeps the running container and its old in-memory state. --no-deps: only the named services, not
-        # the database and app they depend on.
         command.extend(["--force-recreate", *(["--no-deps"] if services else [])])
     if services:
         command.extend(services)
@@ -4646,7 +4690,7 @@ def docker_compose_up(layout: RuntimeLayout, *, services: list[str] | None = Non
         retire_other_service_set_containers(layout)
     retire_egress_helpers(layout)
     ensure_journald_retention_config()
-    subprocess.run(command, check=True)
+    _run_docker_compose_with_retry(command)
     if not services:
         retire_unrendered_containers(layout, reason="compose up of the whole rendered set")
 
