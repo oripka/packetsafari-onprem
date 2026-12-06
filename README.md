@@ -167,7 +167,7 @@ Recommended starting point for small production deployments:
 - RAM: 16 GiB
 - Disk: 200 GiB root or data volume
 
-Heavy PCAP ingestion benefits directly from CPU and memory. For frequent large captures or multi-user analysis, start at 4-8 vCPU and 32 GiB RAM, then use `packetsafari-ops tune --apply` after resizing so worker, engine service, Redis, and PostgreSQL limits match the host. `packetsafari-ops status`, `update`, `upgrade`, and `tune` report a stale-sizing warning when the saved runtime sizing was generated for a different CPU or RAM shape.
+Heavy PCAP ingestion benefits directly from CPU and memory. For frequent large captures or multi-user analysis, start at 4-8 vCPU and 32 GiB RAM, then use `packetsafari-ops tune --apply` after resizing so `app`, `packet-engine`, and PostgreSQL limits match the host. `packetsafari-ops status`, `update`, `upgrade`, and `tune` report a stale-sizing warning when the saved runtime sizing was generated for a different CPU or RAM shape.
 
 Bootstrap installs these packages automatically on Ubuntu when it is run as root. To install them manually, or to disable automatic package installation with `PACKETSAFARI_ONPREM_INSTALL_HOST_DEPS=false`, use:
 
@@ -184,17 +184,14 @@ deployment commands with `sudo`.
 Expose only the ports needed for the deployment:
 
 - `22/tcp` for operator SSH
-- `3000/tcp` for the frontend if accessed directly (with TLS: `80/tcp` and `443/tcp`)
+- `80/tcp` and `443/tcp` via `proxy` when TLS is enabled (plain HTTP defaults to `127.0.0.1:3000` loopback-only unless explicitly exposed)
 - `8080/tcp` and `4448/tcp` only where the deployment proxy is the ingress (static SaaS)
 
-Only the frontend and the deployment proxy publish host ports. Backend, engine service, PostgreSQL and Redis
-publish none; they sit only on the internal app network.
+Only the edge `proxy` (or deployment proxy) publishes host ports. `app`, `packet-engine`, `agent-runner`, `script-sandbox`, PostgreSQL, and `egress-proxy` publish none; they sit only on internal Docker networks (`egress-proxy` is the sole outbound path).
 
-The frontend proxies browser WebSocket traffic from the same-origin `/packet-ws`
-path to the internal engine service (`packet-engine`; `packet-gateway` in releases
-before the rename, and an alias of `packet-engine` for one release after it). It is the
-only container with packet engines: the backend and the worker forward their engine
-requests to it. Do not expose `4448/tcp` publicly. Set
+The edge `proxy` and `app` proxy browser WebSocket traffic from the same-origin `/packet-ws`
+path to the internal engine service (`packet-engine`). It is the
+only container with native packet engines. Do not expose `4448/tcp` publicly. Set
 `NUXT_PUBLIC_PACKET_WS_URL` only when an exceptional deployment intentionally
 bypasses that proxy and provides its own externally reachable `ws://` or
 `wss://` endpoint.
@@ -538,10 +535,10 @@ PostgreSQL and `/storage` from the external backup before serving traffic.
 
 The setup wizard creates the first administrator after finalize and restart.
 For recovery, or when setup was skipped, create it manually from inside the
-backend container:
+`app` container:
 
 ```bash
-docker exec -it packetsafari-backend python3 /app/scripts/create_initial_admin.py --email admin@example.com
+docker exec -it packetsafari-app /packetsafari-api create-admin --email admin@example.com
 ```
 
 ## License Claims
@@ -575,12 +572,12 @@ The installer expects `images` to be a flat map of digest-pinned image reference
 {
   "version": "10.0.1",
   "images": {
-    "frontend": "registry.example.com/packetsafari/frontend@sha256:...",
-    "backend": "registry.example.com/packetsafari/backend@sha256:...",
-    "worker": "registry.example.com/packetsafari/backend@sha256:...",
-    "redis": "registry.example.com/packetsafari/redis-stack-server@sha256:...",
+    "app": "registry.example.com/packetsafari/app@sha256:...",
+    "packet-engine": "registry.example.com/packetsafari/packet-engine@sha256:...",
+    "agent-runner": "registry.example.com/packetsafari/agent-runner@sha256:...",
     "postgres": "registry.example.com/packetsafari/postgres@sha256:...",
-    "egress-ironproxy": "registry.example.com/packetsafari/egress-ironproxy@sha256:..."
+    "egress-ironproxy": "registry.example.com/packetsafari/egress-ironproxy@sha256:...",
+    "proxy": "registry.example.com/packetsafari/proxy@sha256:..."
   }
 }
 ```
@@ -589,23 +586,26 @@ The installer expects `images` to be a flat map of digest-pinned image reference
 
 ## Offline Bundle Shape
 
-Air-gapped upgrades use one signed archive copied to the customer host:
+Air-gapped upgrades use one hybrid-signed archive (`Ed25519` + `SLH-DSA-SHA2-256s` FIPS 205 on `ng` releases) copied to the customer host:
 
 ```text
 packetsafari-10.0.1-offline.tar.zst
   release-manifest.json
   images/
-    frontend.tar.zst
-    backend.tar.zst
+    app.tar.zst
+    packet-engine.tar.zst
+    agent-runner.tar.zst
     egress-ironproxy.tar.zst
-    redis.tar.zst
     postgres.tar.zst
+    proxy.tar.zst
   image-metadata.json
   checksums.txt
   checksums.txt.sig
+  checksums.txt.slhdsa.sig
   license-token.json       # optional, for fresh install bundles
   license-public.pem       # development/local bundles only, never the production trust root
   release-public.pem       # optional copy of the verification public key
+  release-slhdsa-public.pem
   tooling/
     packetsafari-onprem-<ops-version>.tar.gz
   sbom/
