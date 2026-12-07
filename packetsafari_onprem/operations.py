@@ -9320,6 +9320,7 @@ def _proxy_post_json(layout: RuntimeLayout, runtime_env: dict[str, str], url: st
     image = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}}", "packetsafari-egress-proxy"],
                            check=True, capture_output=True, text=True, timeout=20).stdout.strip()
     body_b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    # exec-ok: runs bash inside egress-proxy image sharing app netns
     result = subprocess.run(
         ["docker", "run", "--rm", "--network", f"container:{app}", "--entrypoint", "bash",
          "--cap-drop", "ALL", "--read-only", "--security-opt", "no-new-privileges",
