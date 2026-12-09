@@ -2592,7 +2592,40 @@ def record_version_floor(layout: RuntimeLayout, version_value: str) -> None:
     current = version_floor(layout)
     if current and _release_order_key(version_value) <= _release_order_key(current):
         return
-    _write_json(layout.state_dir / VERSION_FLOOR_FILE, {"schemaVersion": 1, "highestVersion": version_value, "recordedAt": utc_now()})
+    _write_json(layout.state_dir / VERSION_FLOOR_FILE, {**_read_json(layout.state_dir / VERSION_FLOOR_FILE, {}),
+                                                         "schemaVersion": 1, "highestVersion": version_value, "recordedAt": utc_now()})
+
+
+def rollback_floor(layout: RuntimeLayout) -> str:
+    return str(_read_json(layout.state_dir / VERSION_FLOOR_FILE, {}).get("minRollbackVersion") or "")
+
+
+def record_rollback_floor(layout: RuntimeLayout, manifest: dict) -> None:
+    contract = manifest.get("upgradeContract") if isinstance(manifest.get("upgradeContract"), dict) else {}
+    declared = str(contract.get("minRollback") or "").strip()
+    if host_release_line(layout) != "ng" or not declared:
+        return
+    current = rollback_floor(layout)
+    if current and _release_order_key(declared) <= _release_order_key(current):
+        return
+    _write_json(layout.state_dir / VERSION_FLOOR_FILE, {**_read_json(layout.state_dir / VERSION_FLOOR_FILE, {}),
+                                                         "schemaVersion": 1, "minRollbackVersion": declared,
+                                                         "minRollbackSetBy": str(manifest.get("version") or ""),
+                                                         "minRollbackRecordedAt": utc_now()})
+
+
+def guard_rollback_floor(layout: RuntimeLayout, snapshot_dir: Path | None) -> None:
+    floor = rollback_floor(layout)
+    if not floor or snapshot_dir is None:
+        return
+    target = str(_read_json(snapshot_dir / "snapshot.json", {}).get("sourceRelease") or "").strip()
+    if not target:
+        raise RuntimeError(f"This host must not run a release older than {floor}, and the snapshot {snapshot_dir.name} does not "
+                           "name its release; rollback refused.")
+    if _release_order_key(target) < _release_order_key(floor):
+        setter = str(_read_json(layout.state_dir / VERSION_FLOOR_FILE, {}).get("minRollbackSetBy") or "a later release")
+        raise RuntimeError(f"Rollback to {target} refused: release {setter} set {floor} as the oldest release this host may "
+                           "return to. Restore service with the running release, or install a newer one.")
 
 
 def _database_schema_versions(layout: RuntimeLayout) -> list[str] | None:
@@ -5875,6 +5908,7 @@ def install_release(args) -> dict:
         write_release_line_marker(layout, install_manifest)
         if manifest_release_line(install_manifest) == "ng":
             record_version_floor(layout, str(install_manifest.get("version") or ""))
+            record_rollback_floor(layout, install_manifest)
             trust_set.ensure_seeded(
                 layout.state_dir,
                 layout.tmp_dir / "verified-release-key.pem",
@@ -8763,6 +8797,7 @@ def _promote_release(layout: RuntimeLayout, manifest: dict, snapshot_dir: Path, 
     deployment["installedVersion"] = str(manifest.get("version") or "")
     if profile != "saas":
         record_version_floor(layout, deployment["installedVersion"])
+        record_rollback_floor(layout, manifest)
     deployment["mode"] = "normal" if profile == "onprem" else "saas"
     deployment["profile"] = profile
     deployment["installedAt"] = utc_now()
@@ -9161,6 +9196,7 @@ def rollback_release(args) -> dict:
     with upgrade_lock(layout):
         if profile == "onprem":
             snapshot_dir = rollback_generation_snapshot(layout)
+            guard_rollback_floor(layout, snapshot_dir)
             confirm_rollback_plan(layout, snapshot_dir, args)
         else:
             snapshot_dir = latest_snapshot_dir(layout)

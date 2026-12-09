@@ -520,6 +520,7 @@ def main() -> int:
     parser.add_argument("--version")
     parser.add_argument("--channel", default="local")
     parser.add_argument("--upgrade-min-from", default="", help="upgradeContract.minFrom: oldest version this release upgrades from.")
+    parser.add_argument("--min-rollback", default="", help="upgradeContract.minRollback: after this release is installed, rollback refuses any older release than this.")
     parser.add_argument("--upgrade-migrations", default="forward-only", choices=["none", "forward-only", "reversible"])
     parser.add_argument("--upgrade-backup-optional", action="store_true", help="upgradeContract.requiresBackup = false.")
     parser.add_argument("--release-line", default="ng", choices=["ng"], help="Release line recorded in the manifest (on-prem ng line).")
@@ -652,7 +653,8 @@ def main() -> int:
         security_content=security_content,
         release_line=args.release_line,
         upgrade_contract={"minFrom": args.upgrade_min_from, "requiresBackup": not args.upgrade_backup_optional,
-                          "migrations": args.upgrade_migrations},
+                          "migrations": args.upgrade_migrations,
+                          **({"minRollback": args.min_rollback} if args.min_rollback else {})},
     )
     notes = output_dir / "release-notes.md"
     if not notes.exists():
