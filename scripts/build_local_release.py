@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -494,15 +495,20 @@ def build_go_tools(app_root: Path, output_dir: Path, *, version: str, platform: 
         target = output_dir / name
         run([go, "build", "-trimpath", f"-ldflags={ldflags}", "-o", str(target), f"./cmd/{name}"], cwd=source, env=env)
         target.chmod(0o755)
-    der = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(release_public_key), "-outform", "DER"],
-                         check=True, capture_output=True).stdout
+    def fingerprint(path: Path) -> str:
+        body = "".join(line for line in path.read_text(encoding="ascii").splitlines() if not line.startswith("-----"))
+        return "sha256:" + hashlib.sha256(base64.b64decode(body)).hexdigest()
+
+    second = output_dir / "release-slhdsa-public.pem"
+    second_line = f"Second key fingerprint:      {fingerprint(second)}\n" if second.exists() else ""
     note = output_dir / "DELIVERY-NOTE.txt"
     note.write_text(
         f"PacketSafari {version} ({platform})\n\n"
         "Send these values to the customer on a separate channel, not with the release directory.\n\n"
         f"SHA-256 of packetsafari-ops: {sha256(output_dir / 'packetsafari-ops')}\n"
         f"SHA-256 of packetsafari:     {sha256(output_dir / 'packetsafari')}\n"
-        f"Release key fingerprint:     sha256:{hashlib.sha256(der).hexdigest()}\n",
+        f"Release key fingerprint:     {fingerprint(release_public_key)}\n"
+        f"{second_line}",
         encoding="utf-8",
     )
     return note
