@@ -75,12 +75,12 @@ local transport tests do not substitute for full-release qualification.
 From the app repository:
 
 ```bash
-./packetsafari dev rolling-enable   # one-time port transfer; briefly interrupts API
-./packetsafari dev rebuild          # build/apply all regular dev images
-./packetsafari dev update           # current images, no build
-./packetsafari dev update --image backend-dev:latest
-./packetsafari dev rolling-status
-./packetsafari dev rolling-recover  # roll back an unfinished transaction
+./psdev dev rolling-enable   # one-time port transfer; briefly interrupts API
+./psdev dev rebuild          # build/apply all regular dev images
+./psdev dev update           # current images, no build
+./psdev dev update --image backend-dev:latest
+./psdev dev rolling-status
+./psdev dev rolling-recover  # roll back an unfinished transaction
 ```
 
 The proxy owns the existing API port 8080 and, after full-generation bootstrap,
@@ -92,15 +92,15 @@ transaction as the host updater. `dev restart` also uses the update transaction.
 For dependency/image changes, use one command:
 
 ```bash
-./packetsafari dev update --build        # same as dev rebuild
-./packetsafari dev update --build --all  # compatibility alias; --all unnecessary
+./psdev dev update --build        # same as dev rebuild
+./psdev dev update --build --all  # compatibility alias; --all unnecessary
 ```
 
 First bootstrap transfers ports and may interrupt existing work. Once activated,
 shared-service or immutable image schema/protocol changes use the shared maintenance
 procedure: build first, pause ingress with HTTP 503, drain connections/jobs, apply
 resolved images and migrations, verify and reopen. Force it with
-`./packetsafari dev rebuild --maintenance`. Optional fixture/test profiles are
+`./psdev dev rebuild --maintenance`. Optional fixture/test profiles are
 excluded. Pinned third-party images are reused, not rebuilt. Repeat the same
 command after failure to resume its saved plan. `rolling-recover` safely aborts
 application updates before commit; it cannot restore a database after maintenance.
