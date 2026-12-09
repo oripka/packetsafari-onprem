@@ -481,6 +481,33 @@ def write_bootstrap_files(
         )
 
 
+def build_go_tools(app_root: Path, output_dir: Path, *, version: str, platform: str, release_public_key: Path) -> Path | None:
+    go = shutil.which("go") or "/usr/local/go/bin/go"
+    source = app_root / "backend-go"
+    if not Path(go).exists() or not (source / "cmd" / "packetsafari-ops").is_dir():
+        print("Go tools not built: no Go toolchain or no backend-go/cmd/packetsafari-ops in the app tree.")
+        return None
+    arch = platform.split("/")[-1] if "/" in platform else platform
+    env = {**os.environ, "GOOS": "linux", "GOARCH": arch, "CGO_ENABLED": "0"}
+    ldflags = f"-s -w -X github.com/packetsafari/backend/internal/ops/health.Version={version}"
+    for name in ("packetsafari-ops", "packetsafari"):
+        target = output_dir / name
+        run([go, "build", "-trimpath", f"-ldflags={ldflags}", "-o", str(target), f"./cmd/{name}"], cwd=source, env=env)
+        target.chmod(0o755)
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(release_public_key), "-outform", "DER"],
+                         check=True, capture_output=True).stdout
+    note = output_dir / "DELIVERY-NOTE.txt"
+    note.write_text(
+        f"PacketSafari {version} ({platform})\n\n"
+        "Send these values to the customer on a separate channel, not with the release directory.\n\n"
+        f"SHA-256 of packetsafari-ops: {sha256(output_dir / 'packetsafari-ops')}\n"
+        f"SHA-256 of packetsafari:     {sha256(output_dir / 'packetsafari')}\n"
+        f"Release key fingerprint:     sha256:{hashlib.sha256(der).hexdigest()}\n",
+        encoding="utf-8",
+    )
+    return note
+
+
 def write_install_notes(output_dir: Path, bundle_name: str, *, version: str, platform: str, dev_license: bool) -> Path:
     note = output_dir / "INSTALL.md"
     trust_flag = " \\\n    --allow-bundled-license-public-key" if dev_license else ""
@@ -749,6 +776,7 @@ def main() -> int:
         release_version=version,
     )
     install_notes = write_install_notes(output_dir, f"packetsafari-{version}-offline.tar.zst", version=version, platform=args.platform, dev_license=dev_license)
+    delivery_note = build_go_tools(app_root, output_dir, version=version, platform=args.platform, release_public_key=release_public_key)
 
     print(json.dumps({
         "outputDir": str(output_dir),
@@ -756,6 +784,7 @@ def main() -> int:
         "manifest": str(manifest),
         "bootstrap": str(output_dir / "bootstrap.sh"),
         "installNotes": str(install_notes),
+        "deliveryNote": str(delivery_note) if delivery_note else "",
         "privateKeyDir": str(key_dir),
         "devLicenseIncluded": dev_license,
     }, indent=2))
