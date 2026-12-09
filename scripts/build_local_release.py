@@ -217,6 +217,14 @@ def require_image_platform(image: str, platform: str) -> None:
         raise SystemExit(f"{image} is a {found} image, the release is for {wanted}. Run without --skip-infra-pull.")
 
 
+def drop_other_platform_copy(image: str, platform: str) -> None:
+    found = subprocess.run(["docker", "image", "inspect", "--format", "{{.Architecture}}", image],
+                           capture_output=True, text=True)
+    if found.returncode == 0 and found.stdout.strip() != platform.split("/")[-1]:
+        print(f"Removing the local {found.stdout.strip()} copy of {image}: a digest reference holds one platform")
+        run(["docker", "image", "rm", image])
+
+
 def prepare_infra_images(version: str, *, pull: bool, platform: str) -> dict[str, str]:
     images: dict[str, str] = {}
     for service, source in INFRA_IMAGES.items():
@@ -229,6 +237,7 @@ def prepare_infra_images(version: str, *, pull: bool, platform: str) -> dict[str
         images[service] = target
     for service, source in DIGEST_IMAGES.items():
         if pull:
+            drop_other_platform_copy(source, platform)
             print(f"Pulling {source} for {platform}")
             run(["docker", "image", "pull", "--platform", platform, source])
         require_image_platform(source, platform)
