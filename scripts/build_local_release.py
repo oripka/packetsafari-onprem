@@ -209,19 +209,29 @@ def build_app_images(app_root: Path, version: str, *, platform: str) -> dict[str
     return images
 
 
-def prepare_infra_images(version: str, *, pull: bool) -> dict[str, str]:
+def require_image_platform(image: str, platform: str) -> None:
+    wanted = platform.split("/")[-1]
+    found = subprocess.run(["docker", "image", "inspect", "--format", "{{.Architecture}}", image],
+                           check=True, capture_output=True, text=True).stdout.strip()
+    if found != wanted:
+        raise SystemExit(f"{image} is a {found} image, the release is for {wanted}. Run without --skip-infra-pull.")
+
+
+def prepare_infra_images(version: str, *, pull: bool, platform: str) -> dict[str, str]:
     images: dict[str, str] = {}
     for service, source in INFRA_IMAGES.items():
         target = f"{IMAGE_REPOSITORY_PREFIX}/{service}:{version}"
         if pull:
-            print(f"Pulling {source}")
-            run(["docker", "image", "pull", source])
+            print(f"Pulling {source} for {platform}")
+            run(["docker", "image", "pull", "--platform", platform, source])
+        require_image_platform(source, platform)
         run(["docker", "image", "tag", source, target])
         images[service] = target
     for service, source in DIGEST_IMAGES.items():
         if pull:
-            print(f"Pulling {source}")
-            run(["docker", "image", "pull", source])
+            print(f"Pulling {source} for {platform}")
+            run(["docker", "image", "pull", "--platform", platform, source])
+        require_image_platform(source, platform)
         images[service] = source
     return images
 
@@ -674,7 +684,7 @@ def main() -> int:
         }
     else:
         images = build_app_images(app_root, version, platform=args.platform)
-    images.update(prepare_infra_images(version, pull=not args.skip_infra_pull))
+    images.update(prepare_infra_images(version, pull=not args.skip_infra_pull, platform=args.platform))
 
     manifest = write_manifest(
         app_root,
