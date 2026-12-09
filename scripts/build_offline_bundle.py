@@ -77,14 +77,15 @@ def sign_checksums(checksums: Path, private_key: Path, *, slhdsa_key: Path | Non
 
 def create_archive(bundle_root: Path, output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
+    os.environ["COPYFILE_DISABLE"] = "1"
     if output.name.endswith(".zst"):
         raw = output.with_suffix("")
-        subprocess.run(["tar", "-cf", str(raw), "-C", str(bundle_root.parent), bundle_root.name], check=True)
+        subprocess.run(["tar", "--no-xattrs", "-cf", str(raw), "-C", str(bundle_root.parent), bundle_root.name], check=True)
         threads = str(os.getenv("ZSTD_THREADS") or "1").strip() or "1"
         subprocess.run(["zstd", "-q", f"-T{threads}", "-f", str(raw), "-o", str(output)], check=True)
         raw.unlink(missing_ok=True)
         return
-    subprocess.run(["tar", "-cf", str(output), "-C", str(bundle_root.parent), bundle_root.name], check=True)
+    subprocess.run(["tar", "--no-xattrs", "-cf", str(output), "-C", str(bundle_root.parent), bundle_root.name], check=True)
 
 
 def create_onprem_tooling_archive(output_dir: Path, version: str) -> Path:
