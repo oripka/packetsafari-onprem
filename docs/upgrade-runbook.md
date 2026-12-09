@@ -8,14 +8,14 @@ Supported single-node floor:
 
 - CPU: 2 vCPU
 - RAM: 16 GiB
-- Disk: 120 GiB root or data volume
+- Disk: 20 GiB free on the data disk (enforced; below it the storage check refuses)
 - Architecture: match the release artifact, for example `linux-arm64` requires an ARM64 host
 
 Recommended small-production baseline:
 
 - CPU: 4 vCPU
 - RAM: 16 GiB
-- Disk: 200 GiB root or data volume
+- Disk: 100 GiB free under `/var/lib` (below it `doctor` and the storage check warn); more if you keep many captures
 
 Large PCAP imports are CPU-bound during engine/index work (in the engine service, `packet-engine`) and memory-sensitive during worker materialization. For frequent large captures, use 4-8 vCPU and 32 GiB RAM or larger, then run `packetsafari-ops tune --apply` after host resizing. If the host was resized but tuning was not reapplied, `packetsafari-ops status`, `update`, `upgrade`, and `tune` surface a stale-sizing warning with the saved and current host shape.
 

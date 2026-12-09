@@ -36,7 +36,7 @@ release update.
 Supported customer install entrypoints:
 
 ```bash
-curl -fsSL "https://<portal-presigned-url>/bootstrap.sh" | bash -s -- install --license /path/to/license-token.json --manifest ./release-manifest.json
+curl -fsSLO RELEASE/bootstrap.sh && sudo bash bootstrap.sh install --release-url RELEASE --license license-token.json
 ```
 
 ```bash
@@ -158,14 +158,14 @@ Supported single-node floor:
 
 - CPU: 2 vCPU
 - RAM: 16 GiB
-- Disk: 120 GiB root or data volume
+- Disk: 20 GiB free on the data disk (enforced; below it the storage check refuses)
 - Architecture: must match the release artifact, for example `linux-arm64` requires an ARM64 host
 
 Recommended starting point for small production deployments:
 
 - CPU: 4 vCPU
 - RAM: 16 GiB
-- Disk: 200 GiB root or data volume
+- Disk: 100 GiB free under `/var/lib` (below it `doctor` and the storage check warn); more if you keep many captures
 
 Heavy PCAP ingestion benefits directly from CPU and memory. For frequent large captures or multi-user analysis, start at 4-8 vCPU and 32 GiB RAM, then use `packetsafari-ops tune --apply` after resizing so `app`, `packet-engine`, and PostgreSQL limits match the host. `packetsafari-ops status`, `update`, `upgrade`, and `tune` report a stale-sizing warning when the saved runtime sizing was generated for a different CPU or RAM shape.
 

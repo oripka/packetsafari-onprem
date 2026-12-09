@@ -435,7 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_download_args(update)
 
-    verify = subparsers.add_parser("verify-deployment", help="Check public API, Sharkd route, proxy generation, running image digests and host doctor.")
+    verify = subparsers.add_parser("verify-deployment", help="Check public API, packet engine route, proxy generation, running image digests and host doctor.")
     verify.add_argument("--profile", choices=["onprem", "saas"], default="saas")
     verify.add_argument("--public-url", help="Public application URL; defaults to the configured public base URL.")
     verify.add_argument("--origin-peer-ip", help="Freshly observed CloudFront VPC origin ENI IP for trusted-CIDR comparison.")

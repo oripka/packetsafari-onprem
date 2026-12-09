@@ -49,7 +49,7 @@ EXTRA_BACKUP_DIRECTORIES = ("codex", "egress/certs", "agent-cli/workspaces")
 
 SUPPORTED_FILESYSTEMS = {"ext4", "xfs", "btrfs", "zfs"}
 MINIMUM_FREE_BYTES = 20 * 1024**3
-RECOMMENDED_FREE_BYTES = 120 * 1024**3
+RECOMMENDED_FREE_BYTES = 100 * 1024**3
 
 
 def storage_state_path(state_dir: Path) -> Path:
