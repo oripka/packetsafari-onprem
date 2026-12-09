@@ -577,6 +577,11 @@ def step_ai(ctx: SetupContext) -> None:
         base_url = ask_text(ctx, "ai_base_url", "Model server URL", default=AI_DEFAULT_URLS[preset], required=True, validator=_valid_url).rstrip("/")
         api_key = ask_text(ctx, "ai_api_key", "API key (empty if the server needs none)", secret=True)
         default_model = ask_text(ctx, "ai_default_model", "Default model ID (empty to pick after discovery)")
+        trust = ask_choice(ctx, "ai_trust", "Who runs this model server?", [
+            ("internal", "We do, on our own network", "The model gets full packet detail. A team can still turn privacy mode on."),
+            ("contracted", "A provider under a data agreement", "The model gets full packet detail. A team can still turn privacy mode on."),
+            ("external", "Another provider", "Privacy mode is always on: the model gets stand-ins for identities and no payload."),
+        ], default="internal" if preset in LOCAL_AI_PROVIDERS else "external")
         key_env = "OPENROUTER_API_KEY" if preset == "openrouter" else "OPENAI_API_KEY"
         values: dict = {
             "PACKETSAFARI_FEATURE_DISABLE_ALL_AI": False,
@@ -585,6 +590,7 @@ def step_ai(ctx: SetupContext) -> None:
             "PACKETSAFARI_AI_PROVIDER_BASE_URL": base_url,
             "PACKETSAFARI_AI_PROVIDER_ENV_VAR_NAME": key_env,
             "PACKETSAFARI_AI_PROVIDER_DEFAULT_MODEL": default_model,
+            "PACKETSAFARI_AI_PROVIDER_TRUST": trust,
         }
         if api_key:
             values[key_env] = api_key
